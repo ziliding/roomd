@@ -56,8 +56,10 @@ rules) picks the next one from the bots that still owe a reply.
 **Images you post** reach the bots as real images, so a vision model can
 look at them:
 
-- roomd reads unencrypted `m.image` messages. The transcript records
-  `[image: name] caption` and the image's `mxc://` URL, never its data.
+- roomd reads `m.image` messages, in encrypted rooms too when
+  [encryption](#encrypted-rooms-optional) is on. The transcript records
+  `[image: name] caption`, the image's `mxc://` URL and, for an encrypted
+  image, its decryption key; never its data.
 - On a bot's next turn, roomd downloads each image in its delta as that bot
   and attaches it to the run input as an `image_url` part (a data URL),
   after a label such as `Image from Alex (cat.png):`. Each image reaches
@@ -364,6 +366,41 @@ profile's own memory.
   Those entries are tagged `platform: api_server` with session ids starting
   `grp-`, so they are easy to find and delete.
 
+### Encrypted rooms (optional)
+
+With `encryption.enabled`, every bot holds a Matrix encryption device and
+works in end-to-end encrypted rooms as in plain ones, such as a direct chat
+that Element encrypts by default. The design is in
+[docs/design/e2ee.md](docs/design/e2ee.md).
+
+- **Device:** the bot's access token's device. At the first start roomd
+  creates its keys and uploads them; they live only in roomd's store,
+  `<store_dir>/<bot>.db` on the host, encrypted with the secret in
+  `pickle_key_env`. The deploy leaves the store alone.
+- **A device must be roomd's alone.** If the server already holds keys for
+  the token's device that the store does not (Element or another client used
+  that device, or the store was lost), roomd stops at startup and names the
+  bot. Make a fresh token with `deploy/new-token.sh <homeserver> <bot>`,
+  which logs in and creates a new device, and put it in the bot's
+  `access_token_env` variable.
+- **Receiving:** each bot decrypts the room's messages, images and reactions.
+  A message whose key has not arrived waits up to 25 seconds for it; one that
+  still can't be decrypted is logged (`could not decrypt a message`) and
+  dropped.
+- **Sending:** text, notices and images to an encrypted room are encrypted
+  for every device of every member. Reactions and typing notifications go
+  unencrypted, as Matrix sends them.
+- **Cross-signing:** with `bots.<key>.recovery_key_env` set, roomd signs the
+  bot's device with the account's self-signing key, read from secret storage
+  with that recovery key, so Element trusts the device like the account's
+  others. The log says `device cross-signed`, and at later starts `device is
+  cross-signed`; from then on the recovery key is no longer used and its env
+  var can be removed. Without it, an unsigned device is logged as a warning,
+  and Element marks the bot's messages as sent from an unverified device
+  (and hides them when its setting that excludes insecure devices is on).
+  roomd never creates or resets cross-signing keys: the account needs them
+  already, as an account that Element or a Hermes gateway logged in to has.
+
 ## Configuration
 
 Everything you deploy lives in `deploy/`, which is the source of truth:
@@ -395,10 +432,14 @@ deploy/roomd.service        systemd user unit
   - `state_db`;
   - `hermes_timeout` (the most a run may take);
   - `media_dirs`: absolute directories whose images bots may post by path
-    (for example an image generator's output folder).
+    (for example an image generator's output folder);
+  - `encryption`: `enabled`, `pickle_key_env`, `store_dir` (default
+    `crypto`); see [Encrypted rooms](#encrypted-rooms-optional).
 - **`bots.<key>`:**
   - `display`, `mxid`;
   - `access_token_env`: roomd's own device token, not the gateway's;
+  - `recovery_key_env` (optional, with encryption on): the account's
+    recovery key, to cross-sign roomd's device;
   - `hermes.base_url`: e.g. `http://127.0.0.1:8642/p/ada`; the URL, not
     `model`, selects the profile;
   - `hermes.key_env`: that profile's `API_SERVER_KEY`;
@@ -488,7 +529,12 @@ roomd refuses to start on:
   `background_after`) at the top level, or `listener` on a room (now
   `notifier`);
 - a token that belongs to another user (`whoami`);
-- an encrypted room.
+- a joined encrypted room while `encryption.enabled` is off;
+- with encryption on, a bot device whose keys on the server roomd's store
+  does not hold, or an unreadable store (a changed `pickle_key_env` secret);
+- with `recovery_key_env` set and the device unsigned: a recovery key that
+  does not open the account's secret storage, cross-signing keys there that
+  differ from the published ones, or an account without cross-signing keys.
 
 A bot that hasn't joined one of its rooms is logged as a warning: its sync
 loop joins the room as soon as `user` invites it.
@@ -520,7 +566,9 @@ Do this once, before the first message in a group room.
      "all rooms". DMs are exempt, so they keep working.
    - Invite every bot and name the room before anyone speaks. A room with
      two members or fewer counts as a DM and bypasses the allowlist.
-3. **A roomd device per bot.** Don't reuse the gateway's token:
+3. **A roomd device per bot.** Don't reuse the gateway's token. With
+   encryption on, use `deploy/new-token.sh`, which makes a new device each
+   time; without it, a login like this one works:
    ```bash
    curl -s -X POST http://127.0.0.1:6167/_matrix/client/v3/login -H 'Content-Type: application/json' \
      -d '{"type":"m.login.password","identifier":{"type":"m.id.user","user":"ada"},
@@ -531,9 +579,10 @@ Do this once, before the first message in a group room.
    bot's sync loop accepts those invites for the rooms in its config as soon
    as they arrive. It leaves invites from anyone else, and to rooms not in
    its config, alone.
-4. **Unencrypted rooms.** Encryption can't be turned off later. Create the
-   room with encryption off in Element Web/Desktop, or through the API (the
-   result is unencrypted):
+4. **Rooms.** With `encryption.enabled`, any room works. With it off, the
+   rooms must be unencrypted, and encryption can't be turned off later.
+   Create such a room with encryption off in Element Web/Desktop, or through
+   the API (the result is unencrypted):
    ```bash
    curl -s -X POST http://127.0.0.1:6167/_matrix/client/v3/createRoom \
      -H "Authorization: Bearer $ROOMD_ADA_TOKEN" -H 'Content-Type: application/json' \
@@ -571,7 +620,8 @@ overwrites the homelab's copies.
 - **Rules changes:** editing a rules file changes every bot's system prompt,
   so each group session misses the prompt cache once. Run `!reset` if you
   want the bots to start clean.
-- **Without mise:** build with `CGO_ENABLED=0 go build -o roomd ./cmd/roomd`
+- **Without mise:** build with
+  `CGO_ENABLED=0 go build -tags goolm -o roomd ./cmd/roomd`
   and install the files as above. The unit expects the binary in
   `~/.local/bin`, the config in `~/.config/roomd`, and
   `loginctl enable-linger`.
@@ -605,13 +655,16 @@ the facts extracted from it.
 mise run test   # golangci-lint run && go vet ./... && go test -race ./...
 ```
 
-Requires Go ≥ 1.26 and builds as pure Go (no cgo, no libolm).
+Requires Go ≥ 1.26 and builds as pure Go (no cgo, no libolm). Olm is
+mautrix's goolm, selected by the `goolm` build tag: `mise.toml` sets
+`GOFLAGS=-tags=goolm`, and `deploy/deploy.sh` and `.golangci.yml` name it
+too. A `go` command run outside mise needs `-tags goolm`.
 
 ```
 cmd/roomd             wiring, config load, sync loops, signals
 cmd/routereval        replays labelled router calls against candidate models (evals/)
 internal/config       YAML → validated config; secrets from env
-internal/matrixio     per-bot senders, media download and per-bot /sync loops
+internal/matrixio     per-bot senders, media download, per-bot /sync loops, encryption devices
 internal/transcript   SQLite: messages, cursors, generations, steered messages, retain cursors, native history, tasks
 internal/roster       who is who; addressee and pill detection
 internal/contextbuild delta → <msg from="Name"> elements, mention rewriting

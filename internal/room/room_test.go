@@ -150,7 +150,7 @@ func (p fakePoster) SendImage(_ context.Context, _ string, img media.Image, inRe
 	return fmt.Sprintf("$img%d", p.h.seq), nil
 }
 
-func (p fakePoster) Download(_ context.Context, mxc string, maxBytes int64) ([]byte, error) {
+func (p fakePoster) Download(_ context.Context, mxc, _ string, maxBytes int64) ([]byte, error) {
 	p.h.mu.Lock()
 	defer p.h.mu.Unlock()
 	p.h.downloads = append(p.h.downloads, p.bot+": "+mxc)

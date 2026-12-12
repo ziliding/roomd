@@ -89,6 +89,15 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("bot %s: %w", k, err)
 		}
+		defer s.Close()
+		if cfg.Encryption.Enabled {
+			if err := s.EnableEncryption(ctx, cfg.Encryption.StoreOf(k), []byte(cfg.Encryption.PickleKey), log.With("bot", k)); err != nil {
+				return fmt.Errorf("bot %s: %w", k, err)
+			}
+			if err := s.CrossSignDevice(ctx, b.RecoveryKey, log.With("bot", k)); err != nil {
+				return fmt.Errorf("bot %s: %w", k, err)
+			}
+		}
 		senders[k] = s
 		runnerFor[k] = newRunner(cfg, b, store, mgr, log)
 	}
@@ -98,8 +107,8 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		log.Info("pruned idle native sessions", "messages", n)
 	}
 
-	// No joined room may be encrypted. A room a bot has not joined yet is
-	// joined by its sync loop once the user invites it.
+	// A joined encrypted room needs encryption on. A room a bot has not
+	// joined yet is joined by its sync loop once the user invites it.
 	var roomErrs []error
 	syncing := 0
 	for _, k := range keys {
@@ -108,7 +117,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 			continue
 		}
 		syncing++
-		notJoined, err := matrixio.CheckRooms(ctx, senders[k].Client(), rooms)
+		notJoined, err := matrixio.CheckRooms(ctx, senders[k], rooms)
 		for _, r := range notJoined {
 			log.Warn("bot has not joined this room: it joins once you invite it from your account (or check the room id)", "bot", k, "room", r)
 		}
@@ -159,7 +168,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		memory.RunRetainers(ctx, time.Minute, retainers...) // first pass now: catches up after a restart
 	}()
 	log.Info("roomd ready", "rooms", len(cfg.Rooms), "bots", len(keys), "sync_loops", syncing,
-		"router", cfg.Router.Enabled, "router_model", cfg.Router.Model,
+		"router", cfg.Router.Enabled, "router_model", cfg.Router.Model, "encryption", cfg.Encryption.Enabled,
 		"memory", cfg.Memory.Enabled, "retainers", len(retainers), "summary_model", cfg.Memory.Retain.Summary.Model, "media_dirs", len(cfg.MediaDirs))
 
 	// One sync loop per bot, over its own rooms: each event arrives once per
@@ -169,7 +178,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	for _, k := range keys {
 		if rooms := cfg.RoomsOf(k); len(rooms) > 0 {
 			loops.Go(func() {
-				matrixio.Listen(ctx, senders[k].Client(), rooms, startAt, cfg.User, log.With("bot", k), func(m matrixio.Message) {
+				matrixio.Listen(ctx, senders[k], rooms, startAt, cfg.User, log.With("bot", k), func(m matrixio.Message) {
 					orch.Handle(ctx, m)
 				})
 			})

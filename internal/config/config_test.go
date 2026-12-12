@@ -48,6 +48,42 @@ func TestParseDefaultsAndSecrets(t *testing.T) {
 	}
 }
 
+func TestEncryption(t *testing.T) {
+	c, err := Parse([]byte(good), env(allEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Encryption.Enabled || c.Encryption.StoreDir != DefaultCryptoStoreDir {
+		t.Fatalf("absent block: %+v", c.Encryption)
+	}
+	on := good + "encryption: { enabled: true, pickle_key_env: P }\n"
+	if _, err := Parse([]byte(on), env(allEnv)); err == nil || !strings.Contains(err.Error(), "encryption.pickle_key_env: environment variable P is not set") {
+		t.Fatalf("unset pickle key: %v", err)
+	}
+	withKey := map[string]string{"P": " secret "}
+	for k, v := range allEnv {
+		withKey[k] = v
+	}
+	c, err = Parse([]byte(on), env(withKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Encryption.PickleKey != "secret" || c.Encryption.StoreOf("ada") != filepath.Join("crypto", "ada.db") {
+		t.Fatalf("enabled block: %+v", c.Encryption)
+	}
+
+	withRecovery := strings.Replace(on, "access_token_env: T_ADA", "access_token_env: T_ADA\n    recovery_key_env: R_ADA", 1)
+	withKey["R_ADA"] = "EsTx key"
+	c, err = Parse([]byte(withRecovery), env(withKey))
+	if err != nil || c.Bots["ada"].RecoveryKey != "EsTx key" || c.Bots["cleo"].RecoveryKey != "" {
+		t.Fatalf("recovery key: %v %+v", err, c.Bots["ada"])
+	}
+	off := strings.Replace(good, "access_token_env: T_ADA", "access_token_env: T_ADA\n    recovery_key_env: R_ADA", 1)
+	if _, err := Parse([]byte(off), env(withKey)); err == nil || !strings.Contains(err.Error(), "recovery_key_env needs encryption.enabled") {
+		t.Fatalf("recovery key without encryption: %v", err)
+	}
+}
+
 func TestParseRoomIDShapes(t *testing.T) {
 	for _, id := range []string{"!abc:example.com", "!K2xh2cckIpNY0GU1mLjjGKFzK9MS1veWcGbeKysPcoU"} {
 		y := strings.Replace(good, "!abc:example.com", id, 1)

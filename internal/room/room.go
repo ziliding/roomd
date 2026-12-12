@@ -72,8 +72,9 @@ type Poster interface {
 	SendNotice(ctx context.Context, roomID, text string) (string, error)
 	React(ctx context.Context, roomID, eventID, key string) error
 	Typing(ctx context.Context, roomID string, typing bool, timeout time.Duration) error
-	// Download fetches an mxc:// URI as the bot, refusing more than maxBytes.
-	Download(ctx context.Context, mxc string, maxBytes int64) ([]byte, error)
+	// Download fetches an mxc:// URI as the bot, refusing more than maxBytes,
+	// and decrypts it with key (an encrypted room's file info; "" for none).
+	Download(ctx context.Context, mxc, key string, maxBytes int64) ([]byte, error)
 }
 
 // Runner drives runs on one bot's Hermes profile (see hermes.Client).
@@ -1505,7 +1506,7 @@ func entryOf(m matrixio.Message) transcript.Entry {
 	if m.Image != nil {
 		e.Body = strings.TrimSpace(imageLine(m.Image.Name) + " " + m.Body)
 		e.FormattedBody = ""
-		e.MediaURL, e.MediaMIME = m.Image.URL, m.Image.MIME
+		e.MediaURL, e.MediaMIME, e.MediaKey = m.Image.URL, m.Image.MIME, m.Image.Key
 	}
 	return e
 }
@@ -1594,7 +1595,7 @@ func (o *Orchestrator) images(ctx context.Context, w *worker, p Poster, botKey, 
 	}
 	total := 0
 	for _, e := range posted {
-		data, err := p.Download(ctx, e.MediaURL, media.MaxFileBytes)
+		data, err := p.Download(ctx, e.MediaURL, e.MediaKey, media.MaxFileBytes)
 		mime := ""
 		if err == nil {
 			mime, data, err = media.ForVision(data, media.VisionMaxEdge)
