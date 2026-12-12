@@ -237,8 +237,10 @@ func New(o Options) *Orchestrator {
 	}
 	specs := append([]RoomSpec{}, o.RoomSpecs...)
 	for _, r := range o.Rooms {
-		specs = append(specs, RoomSpec{ID: r, Roster: o.Roster, Decider: o.Decider, Group: o.Group, Bots: o.Bots, Notifier: o.Notifier,
-			Memory: o.Memory, BackgroundAfter: o.BackgroundAfter, MaxBotTurns: o.MaxBotTurns, CheckIn: o.CheckIn})
+		specs = append(specs, RoomSpec{
+			ID: r, Roster: o.Roster, Decider: o.Decider, Group: o.Group, Bots: o.Bots, Notifier: o.Notifier,
+			Memory: o.Memory, BackgroundAfter: o.BackgroundAfter, MaxBotTurns: o.MaxBotTurns, CheckIn: o.CheckIn,
+		})
 	}
 	for _, sp := range specs {
 		w := &worker{
@@ -578,8 +580,10 @@ func (o *Orchestrator) continueChat(ctx context.Context, w *worker, q queued) {
 	w.state = turns.State{LastBot: p.Key, Cap: n}
 	// A bot that hands its run to the background replies to the message the
 	// round picks up from, not to the command (or reaction) that asked.
-	req := matrixio.Message{RoomID: w.id, EventID: latest[0].EventID, Sender: latest[0].Sender, Body: latest[0].Body,
-		FormattedBody: latest[0].FormattedBody}
+	req := matrixio.Message{
+		RoomID: w.id, EventID: latest[0].EventID, Sender: latest[0].Sender, Body: latest[0].Body,
+		FormattedBody: latest[0].FormattedBody,
+	}
 	trig := o.botTrigger(w, p.Key, latest[0].Body, false)
 	st := w.state
 	st.Busy = w.busyBots()
@@ -746,13 +750,6 @@ func (o *Orchestrator) chain(ctx context.Context, w *worker, q queued) {
 // returns how many turns a bot took (a reply or a hand-off).
 func (o *Orchestrator) turns(ctx context.Context, w *worker, epoch int64, req matrixio.Message, plan, owed []string) (taken int) {
 	for ctx.Err() == nil {
-		// Checked on every turn, not only when the decider plans: a turn that
-		// ends without a message (silence, failure, a reply discarded by
-		// /reset) goes straight on to the next owed bot without planning.
-		if w.userEpoch.Load() != epoch {
-			o.log.Info("user spoke mid-chain; stopping", "room", w.id)
-			return taken
-		}
 		busy := w.busyBots()
 		pending := slices.DeleteFunc(slices.Clone(owed), func(b string) bool { return slices.Contains(busy, b) })
 		next, continuation := "", len(pending) == 0
@@ -1367,7 +1364,8 @@ func FrameMemory(delta, self, instruction, memory string) string {
 func FrameStatus(delta, self, instruction, memory, status string) string {
 	var b strings.Builder
 	if memory != "" {
-		b.WriteString(memory + "\n\n")
+		b.WriteString(memory)
+		b.WriteString("\n\n")
 	}
 	if delta == "" {
 		b.WriteString("There are no new messages in the group chat since your last reply.\n\n")
