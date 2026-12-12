@@ -64,13 +64,13 @@ func TestMediaColumnsAndMigration(t *testing.T) {
 		}
 		if i == 0 {
 			if _, err := s.Append(ctx, Entry{RoomID: "!r:z", EventID: "$img", Sender: "@alex:z", Body: "[image: cat.jpg]",
-				TS: 2, MediaURL: "mxc://example.com/abc", MediaMIME: "image/jpeg"}); err != nil {
+				TS: 2, MediaURL: "mxc://example.com/abc", MediaMIME: "image/jpeg", MediaKey: `{"v":"v2"}`}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		got, err := s.Since(ctx, "!r:z", 0, 10)
 		s.Close()
-		if err != nil || len(got) != 2 || got[0].MediaURL != "" || got[1].MediaURL != "mxc://example.com/abc" || got[1].MediaMIME != "image/jpeg" {
+		if err != nil || len(got) != 2 || got[0].MediaURL != "" || got[1].MediaURL != "mxc://example.com/abc" || got[1].MediaMIME != "image/jpeg" || got[1].MediaKey != `{"v":"v2"}` {
 			t.Fatalf("entries %+v %v", got, err)
 		}
 	}

@@ -24,7 +24,7 @@ every config key; its "Development" section maps the packages.
 ## Private data
 
 - `deploy/roomd.yaml`, `deploy/roomd.env`, `deploy/personas/`, per-room
-  files in `deploy/rules/`, `roomd.db*`, `deploy/data/` and
+  files in `deploy/rules/`, `roomd.db*`, `deploy/crypto/`, `deploy/data/` and
   `evals/*.jsonl` are the real deployment: real characters, conversations,
   tokens and API keys, all git-ignored. Work from
   `deploy/roomd.example.yaml`, `deploy/roomd.env.example`,

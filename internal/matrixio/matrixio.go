@@ -2,11 +2,16 @@
 // bot (roomd's own device/token for that account, never the Hermes gateway's)
 // for sending and for its own /sync loop (Listen), which turns room events
 // into Messages and accepts the user's invites. Every bot syncs its own rooms,
-// so an event arrives once per bot in the room.
+// so an event arrives once per bot in the room. With encryption enabled
+// (EnableEncryption), each client also holds an Olm device: encrypted events
+// are decrypted before they become Messages, and messages and images to an
+// encrypted room are encrypted.
 package matrixio
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +20,8 @@ import (
 
 	"github.com/ziliding/hermes-roomd/internal/media"
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/crypto/attachment"
+	"maunium.net/go/mautrix/crypto/cryptohelper"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -49,6 +56,9 @@ type ImageRef struct {
 	MIME string // from info.mimetype ("" when the sender gave none)
 	Name string // file name
 	Size int    // from info.size (0 when unknown)
+	// Key is the decryption info (JSON) of an image from an encrypted room,
+	// whose URL then holds ciphertext; "" for an unencrypted image.
+	Key string
 }
 
 // ControlKey is the custom content key roomd puts on its own status notices,
@@ -60,6 +70,7 @@ const ControlKey = "roomd.control"
 type Sender struct {
 	cli     *mautrix.Client
 	msgType event.MessageType
+	crypto  *cryptohelper.CryptoHelper // set by EnableEncryption; nil while encryption is off
 }
 
 // NewSender creates the bot's client and verifies the token belongs to mxid.
@@ -75,6 +86,7 @@ func NewSender(ctx context.Context, homeserver, mxid, token, msgType string) (*S
 	if string(who.UserID) != mxid {
 		return nil, fmt.Errorf("token for %s belongs to %s", mxid, who.UserID)
 	}
+	cli.DeviceID = who.DeviceID
 	return &Sender{cli: cli, msgType: event.MessageType(msgType)}, nil
 }
 
@@ -108,9 +120,22 @@ func (s *Sender) SendReply(ctx context.Context, roomID, text, inReplyTo string) 
 }
 
 // SendImage uploads img to the homeserver's media repository as this bot
-// and posts it as an m.image (a reply to inReplyTo when that is set).
+// and posts it as an m.image (a reply to inReplyTo when that is set). For an
+// encrypted room the file is encrypted before upload and posted as file
+// (key and URL) in place of url.
 func (s *Sender) SendImage(ctx context.Context, roomID string, img media.Image, inReplyTo string) (string, error) {
-	up, err := s.cli.UploadBytesWithName(ctx, img.Data, img.MIME, img.Filename())
+	encrypted, err := s.encryptedRoom(ctx, id.RoomID(roomID))
+	if err != nil {
+		return "", err
+	}
+	data, mime := img.Data, img.MIME
+	var file *attachment.EncryptedFile
+	if encrypted {
+		file = attachment.NewEncryptedFile()
+		data, mime = bytes.Clone(img.Data), "application/octet-stream"
+		file.EncryptInPlace(data)
+	}
+	up, err := s.cli.UploadBytesWithName(ctx, data, mime, img.Filename())
 	if err != nil {
 		return "", fmt.Errorf("uploading image: %w", err)
 	}
@@ -118,9 +143,13 @@ func (s *Sender) SendImage(ctx context.Context, roomID string, img media.Image, 
 		MsgType:  event.MsgImage,
 		Body:     img.Body(),
 		FileName: img.Filename(),
-		URL:      up.ContentURI.CUString(),
 		Info:     &event.FileInfo{MimeType: img.MIME, Size: len(img.Data), Width: img.Width, Height: img.Height},
 		Mentions: &event.Mentions{},
+	}
+	if file != nil {
+		content.File = &event.EncryptedFileInfo{EncryptedFile: *file, URL: up.ContentURI.CUString()}
+	} else {
+		content.URL = up.ContentURI.CUString()
 	}
 	if inReplyTo != "" {
 		content.RelatesTo = &event.RelatesTo{InReplyTo: &event.InReplyTo{EventID: id.EventID(inReplyTo)}}
@@ -133,7 +162,8 @@ func (s *Sender) SendImage(ctx context.Context, roomID string, img media.Image, 
 }
 
 // Download fetches an mxc:// URI as this bot, refusing more than maxBytes.
-func (s *Sender) Download(ctx context.Context, mxc string, maxBytes int64) ([]byte, error) {
+// A non-empty key (ImageRef.Key) decrypts an encrypted room's file.
+func (s *Sender) Download(ctx context.Context, mxc, key string, maxBytes int64) ([]byte, error) {
 	uri, err := id.ParseContentURI(mxc)
 	if err != nil {
 		return nil, err
@@ -149,6 +179,9 @@ func (s *Sender) Download(ctx context.Context, mxc string, maxBytes int64) ([]by
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, fmt.Errorf("media larger than %d bytes", maxBytes)
+	}
+	if key != "" {
+		return decryptMedia(data, key)
 	}
 	return data, nil
 }
@@ -181,9 +214,6 @@ func (s *Sender) SendNotice(ctx context.Context, roomID, text string) (string, e
 	return string(resp.EventID), nil
 }
 
-// Client exposes the underlying mautrix client (Listen syncs on it).
-func (s *Sender) Client() *mautrix.Client { return s.cli }
-
 // inviterOf returns who sent the invite of user among invite state events.
 func inviterOf(events []*event.Event, user string) string {
 	for _, e := range events {
@@ -194,13 +224,14 @@ func inviterOf(events []*event.Event, user string) string {
 	return ""
 }
 
-// CheckRooms returns the rooms the bot behind cli has not joined (Listen
-// joins one when the user invites the bot to it), and fails if a joined room
-// is end-to-end encrypted (roomd cannot read or send encrypted messages).
-func CheckRooms(ctx context.Context, cli *mautrix.Client, rooms []string) (notJoined []string, err error) {
-	joined, err := cli.JoinedRooms(ctx)
+// CheckRooms returns the rooms the bot s has not joined (Listen joins one
+// when the user invites the bot to it) and readies the joined ones
+// (prepareRoom): it fails if a joined room is end-to-end encrypted while the
+// bot's encryption is off.
+func CheckRooms(ctx context.Context, s *Sender, rooms []string) (notJoined []string, err error) {
+	joined, err := s.cli.JoinedRooms(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("listing the rooms %s has joined: %w", cli.UserID, err)
+		return nil, fmt.Errorf("listing the rooms %s has joined: %w", s.cli.UserID, err)
 	}
 	in := map[id.RoomID]bool{}
 	for _, r := range joined.JoinedRooms {
@@ -212,44 +243,37 @@ func CheckRooms(ctx context.Context, cli *mautrix.Client, rooms []string) (notJo
 			notJoined = append(notJoined, r)
 			continue
 		}
-		errs = append(errs, checkEncryption(ctx, cli, id.RoomID(r)))
+		errs = append(errs, prepareRoom(ctx, s, id.RoomID(r)))
 	}
 	return notJoined, errors.Join(errs...)
 }
 
-// checkEncryption fails if room, which the bot behind cli has joined, is
-// end-to-end encrypted.
-func checkEncryption(ctx context.Context, cli *mautrix.Client, room id.RoomID) error {
-	var enc event.EncryptionEventContent
-	err := cli.StateEvent(ctx, room, event.StateEncryption, "", &enc)
-	switch {
-	case err == nil && enc.Algorithm != "":
-		return fmt.Errorf("room %s is end-to-end encrypted (%s); roomd only works in unencrypted rooms, and encryption cannot be turned off, so create a new room with encryption disabled", room, enc.Algorithm)
-	case err == nil, errors.Is(err, mautrix.MNotFound):
-		return nil // unencrypted
-	default:
-		return fmt.Errorf("room %s: %s checking encryption: %w", room, cli.UserID, err)
-	}
-}
-
-// Listen syncs on cli, filtered to rooms, and calls handle for every text or
-// image message and every reaction sent after startAt. Edits (m.replace) and
-// other msgtypes are dropped. It accepts an invite to one of rooms that
-// inviter sent, as soon as a sync delivers it; invites from anyone else, and
-// to other rooms, are left alone. A failed sync is retried with a growing
-// delay, from where it left off. It blocks until ctx is done.
-func Listen(ctx context.Context, cli *mautrix.Client, rooms []string, startAt time.Time, inviter string, log *slog.Logger, handle func(Message)) {
+// Listen syncs as the bot s, filtered to rooms, and calls handle for every
+// text or image message and every reaction sent after startAt, decrypted
+// first when it arrives encrypted. Edits (m.replace) and other msgtypes are
+// dropped. It accepts an invite to one of rooms that inviter sent, as soon as
+// a sync delivers it; invites from anyone else, and to other rooms, are left
+// alone. A failed sync is retried with a growing delay, from where it left
+// off. It blocks until ctx is done.
+func Listen(ctx context.Context, s *Sender, rooms []string, startAt time.Time, inviter string, log *slog.Logger, handle func(Message)) {
+	cli := s.cli
 	want := map[id.RoomID]bool{}
 	roomIDs := make([]id.RoomID, 0, len(rooms))
 	for _, r := range rooms {
 		want[id.RoomID(r)] = true
 		roomIDs = append(roomIDs, id.RoomID(r))
 	}
-	syncer := mautrix.NewDefaultSyncer()
+	// NewClient's syncer, which EnableEncryption has hooked decryption into.
+	syncer := cli.Syncer.(*mautrix.DefaultSyncer)
+	types := []event.Type{event.EventMessage, event.EventReaction, event.EventEncrypted}
+	if s.crypto != nil {
+		// The state store follows these to know who receives room keys.
+		types = append(types, event.StateMember, event.StateEncryption, event.StateHistoryVisibility)
+	}
 	syncer.FilterJSON = &mautrix.Filter{
 		Room: &mautrix.RoomFilter{
 			Rooms:    roomIDs,
-			Timeline: &mautrix.FilterPart{Types: []event.Type{event.EventMessage, event.EventReaction, event.EventEncrypted}, Limit: 50},
+			Timeline: &mautrix.FilterPart{Types: types, Limit: 50},
 		},
 		Presence:    &mautrix.FilterPart{NotTypes: []event.Type{{Type: "*"}}},
 		AccountData: &mautrix.FilterPart{NotTypes: []event.Type{{Type: "*"}}},
@@ -291,22 +315,28 @@ func Listen(ctx context.Context, cli *mautrix.Client, rooms []string, startAt ti
 		log.Debug("sync", "joined_rooms", len(resp.Rooms.Join), "invited_rooms", len(resp.Rooms.Invite), "initial", since == "")
 		for r, inv := range resp.Rooms.Invite {
 			if want[r] {
-				acceptInvite(ctx, cli, r, inv, inviter, log)
+				acceptInvite(ctx, s, r, inv, inviter, log)
 			}
 		}
 		return true
 	})
-	syncer.OnEventType(event.EventEncrypted, func(_ context.Context, evt *event.Event) {
-		if want[evt.RoomID] && evt.Timestamp >= startMS {
-			log.Warn("ignoring an encrypted message: roomd cannot read encrypted rooms; use a room with encryption off",
-				"room", evt.RoomID, "sender", evt.Sender)
-		}
-	})
-	cli.Syncer = syncer
-	// A fresh in-memory sync store each start: no persisted since-token, so
-	// the first /sync returns a backlog that startAt filters out.
-	cli.Store = mautrix.NewMemorySyncStore()
+	if s.crypto == nil {
+		syncer.OnEventType(event.EventEncrypted, func(_ context.Context, evt *event.Event) {
+			if want[evt.RoomID] && evt.Timestamp >= startMS {
+				log.Warn("ignoring an encrypted message: encryption is off in roomd.yaml (encryption.enabled)",
+					"room", evt.RoomID, "sender", evt.Sender)
+			}
+		})
+		// A fresh in-memory sync store each start: no persisted since-token,
+		// so the first /sync returns a backlog that startAt filters out.
+		// With encryption the since-token persists (EnableEncryption), and
+		// startAt filters what arrived while roomd was down.
+		cli.Store = mautrix.NewMemorySyncStore()
+	}
 	log.Info("matrix sync starting", "as", cli.UserID, "rooms", len(rooms))
+	if s.crypto != nil {
+		acceptPendingInvites(ctx, s, roomIDs, inviter, log)
+	}
 	delay := retryMin
 	for {
 		began := time.Now()
@@ -330,9 +360,35 @@ func Listen(ctx context.Context, cli *mautrix.Client, rooms []string, startAt ti
 // Delays between restarts of a failed sync loop.
 var retryMin, retryMax = 10 * time.Second, 5 * time.Minute
 
-// acceptInvite joins room if inviter sent the bot's invite to it, then warns
-// if the room is encrypted.
-func acceptInvite(ctx context.Context, cli *mautrix.Client, room id.RoomID, inv *mautrix.SyncInvitedRoom, inviter string, log *slog.Logger) {
+// acceptPendingInvites accepts inviter's invites to rooms that are still
+// pending from before this start. With encryption the since-token persists,
+// so the loop's syncs carry only invites sent after the last run; one sync
+// without a token, filtered down to the invites of rooms, lists the rest.
+func acceptPendingInvites(ctx context.Context, s *Sender, rooms []id.RoomID, inviter string, log *slog.Logger) {
+	none := &mautrix.FilterPart{NotTypes: []event.Type{{Type: "*"}}}
+	filter, err := json.Marshal(&mautrix.Filter{
+		Room:        &mautrix.RoomFilter{Rooms: rooms, Timeline: none, State: none, Ephemeral: none, AccountData: none},
+		Presence:    none,
+		AccountData: none,
+	})
+	if err != nil {
+		log.Error("listing pending invites", "err", err)
+		return
+	}
+	resp, err := s.cli.FullSyncRequest(ctx, mautrix.ReqSync{FilterID: string(filter)})
+	if err != nil {
+		log.Warn("listing pending invites; the user's invites sent before this start wait for the next one", "err", err)
+		return
+	}
+	for r, inv := range resp.Rooms.Invite {
+		acceptInvite(ctx, s, r, inv, inviter, log)
+	}
+}
+
+// acceptInvite joins room if inviter sent the bot's invite to it, then
+// readies it (prepareRoom), logging an error when the room is unusable.
+func acceptInvite(ctx context.Context, s *Sender, room id.RoomID, inv *mautrix.SyncInvitedRoom, inviter string, log *slog.Logger) {
+	cli := s.cli
 	l := log.With("as", cli.UserID, "room", room)
 	if from := inviterOf(inv.State.Events, cli.UserID.String()); from != inviter {
 		l.Warn("ignoring an invite: only the configured user's invites are accepted", "from", from)
@@ -343,7 +399,7 @@ func acceptInvite(ctx context.Context, cli *mautrix.Client, room id.RoomID, inv 
 		return
 	}
 	l.Info("accepted the user's invite")
-	if err := checkEncryption(ctx, cli, room); err != nil {
+	if err := prepareRoom(ctx, s, room); err != nil {
 		l.Error("joined room is unusable", "err", err)
 	}
 }
@@ -375,10 +431,17 @@ func toMessage(evt *event.Event) (Message, bool) {
 	switch c.MsgType {
 	case event.MsgText, event.MsgNotice, event.MsgEmote:
 	case event.MsgImage:
-		if c.URL == "" { // an encrypted file (c.File): roomd can't read those
+		img = &ImageRef{URL: string(c.URL), Name: c.FileName}
+		if c.URL == "" && c.File != nil { // from an encrypted room
+			key, err := json.Marshal(c.File.EncryptedFile)
+			if err != nil {
+				return Message{}, false
+			}
+			img.URL, img.Key = string(c.File.URL), string(key)
+		}
+		if img.URL == "" {
 			return Message{}, false
 		}
-		img = &ImageRef{URL: string(c.URL), Name: c.FileName}
 		if c.Info != nil {
 			img.MIME, img.Size = c.Info.MimeType, c.Info.Size
 		}

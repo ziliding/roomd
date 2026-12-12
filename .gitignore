@@ -4,6 +4,8 @@ roomd.db*
 !deploy/roomd.env.example
 /roomd
 deploy/data/
+# encryption keys of the bots' devices (encryption.store_dir)
+deploy/crypto/
 # personas are private; deploy/deploy.sh copies them to the host
 deploy/personas/
 # only the default group rules and the worker rules are shared; per-room

@@ -45,16 +45,21 @@ type Hermes struct {
 // Bot is one character: a Matrix account roomd posts as, plus the backend
 // that writes its replies (a Hermes profile, or a model roomd calls itself).
 type Bot struct {
-	Key            string  `yaml:"-"` // map key, e.g. "ada"
-	Display        string  `yaml:"display"`
-	MXID           string  `yaml:"mxid"`
-	AccessTokenEnv string  `yaml:"access_token_env"`
+	Key            string `yaml:"-"` // map key, e.g. "ada"
+	Display        string `yaml:"display"`
+	MXID           string `yaml:"mxid"`
+	AccessTokenEnv string `yaml:"access_token_env"`
+	// RecoveryKeyEnv (optional, needs encryption.enabled) names the env var
+	// holding the account's recovery key; roomd reads the self-signing key
+	// from secret storage with it to cross-sign its own device.
+	RecoveryKeyEnv string  `yaml:"recovery_key_env"`
 	Backend        Backend `yaml:"backend"` // default hermes
 	Hermes         Hermes  `yaml:"hermes"`  // backend hermes only
 	Native         *Native `yaml:"native"`  // backend native only
 	Blurb          string  `yaml:"blurb"`
 
 	AccessToken string `yaml:"-"` // resolved from AccessTokenEnv
+	RecoveryKey string `yaml:"-"` // resolved from RecoveryKeyEnv when set
 }
 
 // Backend is what writes a bot's replies.
@@ -392,10 +397,35 @@ type Config struct {
 	Router    Router          `yaml:"router"`
 	Memory    Memory          `yaml:"memory"`
 	// Workers are the helpers native bots delegate to, by name.
-	Workers map[string]*Worker `yaml:"workers"`
-	Tasks   Tasks              `yaml:"tasks"`
-	CheckIn CheckIn            `yaml:"check_in"`
+	Workers    map[string]*Worker `yaml:"workers"`
+	Tasks      Tasks              `yaml:"tasks"`
+	CheckIn    CheckIn            `yaml:"check_in"`
+	Encryption Encryption         `yaml:"encryption"`
 }
+
+// Encryption lets every bot read and post in end-to-end encrypted rooms
+// (docs/design/e2ee.md). With Enabled false (or the block absent) a joined
+// encrypted room stops startup and nothing here is validated.
+type Encryption struct {
+	Enabled bool `yaml:"enabled"`
+	// PickleKeyEnv names the env var holding the secret that encrypts the
+	// stored Olm account and Megolm sessions.
+	PickleKeyEnv string `yaml:"pickle_key_env"`
+	// StoreDir holds one SQLite crypto store per bot, <bot>.db. Relative to
+	// the config file's folder.
+	StoreDir string `yaml:"store_dir"`
+
+	PickleKey string `yaml:"-"` // resolved from PickleKeyEnv
+}
+
+// StoreOf is bot key's crypto store file.
+func (e Encryption) StoreOf(key string) string {
+	return filepath.Join(e.StoreDir, key+".db")
+}
+
+// DefaultCryptoStoreDir is encryption.store_dir when the config names none,
+// relative to the config's directory.
+const DefaultCryptoStoreDir = "crypto"
 
 // DefaultRulesFile is a room's rules_file when it names none, relative to
 // the config's directory.
@@ -451,8 +481,8 @@ var (
 )
 
 // Load reads, defaults, resolves env secrets and validates the config at path.
-// Relative paths (state_db, rules and persona files) resolve against the
-// config's directory.
+// Relative paths (state_db, encryption.store_dir, rules and persona files)
+// resolve against the config's directory.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -465,6 +495,9 @@ func Load(path string) (*Config, error) {
 	dir := filepath.Dir(path)
 	if !filepath.IsAbs(cfg.StateDB) {
 		cfg.StateDB = filepath.Join(dir, cfg.StateDB)
+	}
+	if !filepath.IsAbs(cfg.Encryption.StoreDir) {
+		cfg.Encryption.StoreDir = filepath.Join(dir, cfg.Encryption.StoreDir)
 	}
 	if cfg.Router.LogFile != "" && !filepath.IsAbs(cfg.Router.LogFile) {
 		cfg.Router.LogFile = filepath.Join(dir, cfg.Router.LogFile)
@@ -607,6 +640,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.StateDB == "" {
 		c.StateDB = "roomd.db"
+	}
+	if c.Encryption.StoreDir == "" {
+		c.Encryption.StoreDir = DefaultCryptoStoreDir
 	}
 	if c.HermesTimeout == 0 {
 		c.HermesTimeout = DefaultHermesTimeout
@@ -847,6 +883,13 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 			mxids[b.MXID] = "bots." + key
 		}
 		b.AccessToken = resolveEnv(lookupEnv, b.AccessTokenEnv, "bots."+key+".access_token_env", fail)
+		if b.RecoveryKeyEnv != "" {
+			if !c.Encryption.Enabled {
+				fail("bots.%s.recovery_key_env needs encryption.enabled", key)
+			} else {
+				b.RecoveryKey = resolveEnv(lookupEnv, b.RecoveryKeyEnv, "bots."+key+".recovery_key_env", fail)
+			}
+		}
 		switch b.Backend {
 		case BackendHermes:
 			if b.Native != nil {
@@ -884,6 +927,9 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 		c.Router.Key = resolveEnv(lookupEnv, c.Router.KeyEnv, "router.key_env", fail)
 	}
 	c.validateMemory(lookupEnv, fail)
+	if c.Encryption.Enabled {
+		c.Encryption.PickleKey = resolveEnv(lookupEnv, c.Encryption.PickleKeyEnv, "encryption.pickle_key_env", fail)
+	}
 	return errors.Join(errs...)
 }
 

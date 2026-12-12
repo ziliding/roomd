@@ -1,5 +1,9 @@
 version: "2"
 
+run:
+  # goolm: mautrix's pure-Go Olm (docs/design/e2ee.md).
+  build-tags: [goolm]
+
 linters:
   settings:
     errcheck:
@@ -15,6 +19,7 @@ linters:
         - (*database/sql.Rows).Close
         - (*database/sql.Tx).Rollback
         - (*github.com/ziliding/hermes-roomd/internal/transcript.Store).Close
+        - (*github.com/ziliding/hermes-roomd/internal/matrixio.Sender).Close
         - (net/http.ResponseWriter).Write
         - (*encoding/json.Encoder).Encode
         - io.WriteString

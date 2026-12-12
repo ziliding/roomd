@@ -52,7 +52,7 @@ func TestCheckRooms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			notJoined, err := CheckRooms(context.Background(), cli, []string{room})
+			notJoined, err := CheckRooms(context.Background(), &Sender{cli: cli}, []string{room})
 			if got := len(notJoined) == 1 && notJoined[0] == room; got != tt.wantNotJoined {
 				t.Errorf("not joined %v, want the room listed: %v", notJoined, tt.wantNotJoined)
 			}
@@ -224,7 +224,9 @@ func TestImageMessages(t *testing.T) {
 			true, Message{Image: &ImageRef{URL: "mxc://example.com/a", MIME: "image/jpeg", Name: "cat.jpg", Size: 1234}}},
 		{"image with caption", `{"msgtype":"m.image","body":"Ada, look at this","filename":"cat.jpg","url":"mxc://example.com/a","m.mentions":{"user_ids":["@ada:z"]}}`,
 			true, Message{Body: "Ada, look at this", Mentions: []string{"@ada:z"}, Image: &ImageRef{URL: "mxc://example.com/a", Name: "cat.jpg"}}},
-		{"encrypted image is dropped", `{"msgtype":"m.image","body":"cat.jpg","file":{"url":"mxc://example.com/a"}}`, false, Message{}},
+		{"encrypted image", `{"msgtype":"m.image","body":"cat.jpg","file":{"url":"mxc://example.com/a","iv":"x","v":"v2"}}`,
+			true, Message{Image: &ImageRef{URL: "mxc://example.com/a", Name: "cat.jpg", Key: `{"iv":"x","v":"v2"}`}}},
+		{"image without media is dropped", `{"msgtype":"m.image","body":"cat.jpg"}`, false, Message{}},
 		{"video is dropped", `{"msgtype":"m.video","body":"v.mp4","url":"mxc://example.com/v"}`, false, Message{}},
 	}
 	for _, tt := range tests {
@@ -262,14 +264,14 @@ func TestDownloadLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Sender{cli: cli}
-	data, err := s.Download(context.Background(), "mxc://example.com/abc", 10)
+	data, err := s.Download(context.Background(), "mxc://example.com/abc", "", 10)
 	if err != nil || string(data) != "0123456789" || path != "/_matrix/client/v1/media/download/example.com/abc" {
 		t.Fatalf("data %q err %v path %q", data, err, path)
 	}
-	if _, err := s.Download(context.Background(), "mxc://example.com/abc", 9); err == nil {
+	if _, err := s.Download(context.Background(), "mxc://example.com/abc", "", 9); err == nil {
 		t.Fatal("over the limit must fail")
 	}
-	if _, err := s.Download(context.Background(), "https://example.com/x", 9); err == nil {
+	if _, err := s.Download(context.Background(), "https://example.com/x", "", 9); err == nil {
 		t.Fatal("not an mxc URI must fail")
 	}
 }
@@ -346,7 +348,7 @@ func TestListenAcceptsTheUsersInvites(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		Listen(ctx, cli, []string{"!mine", "!theirs"}, time.Now(), "@alex:z", slog.New(slog.NewTextHandler(io.Discard, nil)), func(Message) {})
+		Listen(ctx, &Sender{cli: cli}, []string{"!mine", "!theirs"}, time.Now(), "@alex:z", slog.New(slog.NewTextHandler(io.Discard, nil)), func(Message) {})
 		close(done)
 	}()
 	select {

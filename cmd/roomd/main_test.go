@@ -161,4 +161,4 @@ func retainersRunOnce(ctx context.Context, rs []*memory.Retainer) {
 	}
 }
 
-func (nopPoster) Download(context.Context, string, int64) ([]byte, error) { return nil, nil }
+func (nopPoster) Download(context.Context, string, string, int64) ([]byte, error) { return nil, nil }

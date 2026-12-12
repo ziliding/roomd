@@ -47,7 +47,7 @@ version=$(git describe --always --dirty)
 bin="dist/roomd-linux-$goarch"
 step "Building $version for linux/$goarch"
 mkdir -p dist
-GOOS=linux GOARCH="$goarch" CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$bin" ./cmd/roomd
+GOOS=linux GOARCH="$goarch" CGO_ENABLED=0 go build -tags goolm -trimpath -ldflags='-s -w' -o "$bin" ./cmd/roomd
 
 
 step "Checking deploy/roomd.yaml"
