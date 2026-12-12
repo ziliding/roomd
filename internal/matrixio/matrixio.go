@@ -183,11 +183,25 @@ func (s *Sender) SendNotice(ctx context.Context, roomID, text string) (string, e
 // Client exposes the underlying mautrix client (the listener reuses one).
 func (s *Sender) Client() *mautrix.Client { return s.cli }
 
-// CheckRooms fails if a configured room is end-to-end encrypted (roomd cannot
-// read or send encrypted messages) or the listener is not joined to it.
+// CheckRooms fails if the bot behind cli has not joined a room (an invite
+// it has not accepted counts as not joined: roomd never accepts invites, and
+// /sync delivers nothing from such a room), or if a room is end-to-end
+// encrypted (roomd cannot read or send encrypted messages).
 func CheckRooms(ctx context.Context, cli *mautrix.Client, rooms []string) error {
+	joined, err := cli.JoinedRooms(ctx)
+	if err != nil {
+		return fmt.Errorf("listing the rooms %s has joined: %w", cli.UserID, err)
+	}
+	in := map[id.RoomID]bool{}
+	for _, r := range joined.JoinedRooms {
+		in[r] = true
+	}
 	var errs []error
 	for _, r := range rooms {
+		if !in[id.RoomID(r)] {
+			errs = append(errs, fmt.Errorf("room %s: %s has not joined it (or the room id is wrong); roomd does not accept invites, so accept the invite as %s", r, cli.UserID, cli.UserID))
+			continue
+		}
 		var enc event.EncryptionEventContent
 		err := cli.StateEvent(ctx, id.RoomID(r), event.StateEncryption, "", &enc)
 		switch {

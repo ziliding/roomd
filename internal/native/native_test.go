@@ -10,6 +10,7 @@ import (
 
 	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/native/nativetest"
+	"github.com/ziliding/hermes-roomd/internal/tasks"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 )
 
@@ -218,5 +219,137 @@ func TestHistoryIsCapped(t *testing.T) {
 	}
 	if got := roles(srv.Requests()[2].Messages); got != "system:"+persona+"\n\nrules for eve | user:two | assistant:ok | user:three" {
 		t.Fatalf("third call %s", got)
+	}
+}
+
+// fakeTasks records delegation calls.
+type fakeTasks struct {
+	delegated []tasks.DelegateRequest
+	metas     []tasks.RunMeta
+}
+
+func (f *fakeTasks) Delegate(_ context.Context, m tasks.RunMeta, req tasks.DelegateRequest) (transcript.Task, error) {
+	if req.Task == "refuse" {
+		return transcript.Task{}, &tasks.ToolError{Msg: "too many tasks"}
+	}
+	f.delegated, f.metas = append(f.delegated, req), append(f.metas, m)
+	return transcript.Task{ID: "t_1", Status: transcript.TaskRunning}, nil
+}
+
+func (f *fakeTasks) Result(_ context.Context, bot, id string) (tasks.ResultView, error) {
+	return tasks.ResultView{TaskID: id, Status: "completed", Result: "report for " + bot}, nil
+}
+
+func (f *fakeTasks) Cancel(context.Context, string, string) error { return nil }
+
+func withTools(ft *fakeTasks, workers ...WorkerInfo) func(*Options) {
+	return func(o *Options) {
+		o.Bot, o.UserName, o.Tasks, o.Workers, o.MaxToolRounds, o.MaxOpenTasks = "eve", "Alex", ft, workers, 3, 2
+	}
+}
+
+func TestToolLoopDelegatesAndStoresTheRounds(t *testing.T) {
+	srv := nativetest.New(t)
+	srv.Handle = func(n int, r nativetest.Request) nativetest.Reply {
+		if n == 1 {
+			return nativetest.Reply{ToolCalls: []nativetest.ToolCall{{ID: "c1", Name: "delegate", Arguments: `{"task":"check the image server"}`}}}
+		}
+		return nativetest.Reply{Content: "On it."}
+	}
+	ft := &fakeTasks{}
+	r, _ := newRunner(t, srv, withTools(ft, WorkerInfo{Name: "general", Description: "General helper."}))
+	ctx := tasks.WithRunMeta(context.Background(), tasks.RunMeta{RoomID: "!r", BotKey: "eve", ReplyTo: "$ask"})
+	id, err := r.Start(ctx, "s1", "rules for eve", "check the image server please")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := wait(t, r, id); st.Status != hermes.StatusCompleted || st.Output != "On it." || st.Partial {
+		t.Fatalf("run %+v", st)
+	}
+	if len(ft.delegated) != 1 || ft.delegated[0].Task != "check the image server" || ft.delegated[0].MaxOpen != 2 ||
+		ft.metas[0].ReplyTo != "$ask" || strings.Join(ft.delegated[0].Allowed, ",") != "general" {
+		t.Fatalf("delegated %+v %+v", ft.delegated, ft.metas)
+	}
+	reqs := srv.Requests()
+	sys := reqs[0].Messages[0].Content
+	if !strings.HasPrefix(sys, persona+"\n\nrules for eve\n\n## Handing work to a helper") || strings.Contains(sys, "{{user}}") ||
+		!strings.Contains(sys, "Do it only when Alex plainly asks") {
+		t.Fatalf("system message:\n%s", sys)
+	}
+	if strings.Join(reqs[0].Tools, ",") != "delegate,get_delegate_result,cancel_delegate" || string(reqs[0].ToolsRaw) != string(reqs[1].ToolsRaw) {
+		t.Fatalf("tools %v", reqs[0].Tools)
+	}
+	second := reqs[1].Messages
+	call, res := second[len(second)-2], second[len(second)-1]
+	if call.Role != "assistant" || len(call.ToolCalls) != 1 || res.Role != "tool" || res.ToolCallID != "c1" ||
+		res.Content != `{"status":"running","task_id":"t_1"}` {
+		t.Fatalf("second call ends with %+v, %+v", call, res)
+	}
+	// The next run sees the whole exchange from the history.
+	finish(t, r, "s1", "thanks")
+	got := roles(srv.Requests()[2].Messages[1:])
+	want := `user:check the image server please | assistant: | tool:{"status":"running","task_id":"t_1"} | assistant:On it. | user:thanks`
+	if got != want {
+		t.Fatalf("history\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestToolSchemaNamesWorkersOnlyWhenThereAreSeveral(t *testing.T) {
+	one := toolSchemas([]WorkerInfo{{Name: "general", Description: "g"}})
+	if _, ok := one[0].Function.Parameters["properties"].(map[string]any)["worker"]; ok {
+		t.Fatal("one worker: the delegate schema has a worker property")
+	}
+	two := toolSchemas([]WorkerInfo{{Name: "general", Description: "g"}, {Name: "coder", Description: "c"}})
+	w, ok := two[0].Function.Parameters["properties"].(map[string]any)["worker"].(map[string]any)
+	if !ok || strings.Join(w["enum"].([]string), ",") != "general,coder" || !strings.Contains(w["description"].(string), "coder: c") {
+		t.Fatalf("two workers: worker property %+v", w)
+	}
+	if req := two[0].Function.Parameters["required"].([]string); strings.Join(req, ",") != "task,worker" {
+		t.Fatalf("required %v", req)
+	}
+}
+
+func TestToolErrorsAndRoundCap(t *testing.T) {
+	srv := nativetest.New(t)
+	srv.Handle = func(n int, r nativetest.Request) nativetest.Reply {
+		// Always asks for a tool; the third (last allowed) answer has text.
+		reply := nativetest.Reply{ToolCalls: []nativetest.ToolCall{{ID: "c", Name: "delegate", Arguments: `{"task":"refuse"}`}}}
+		if n == 3 {
+			reply.Content = "I couldn't start it."
+		}
+		return reply
+	}
+	r, _ := newRunner(t, srv, withTools(&fakeTasks{}, WorkerInfo{Name: "general"}))
+	id, err := r.Start(tasks.WithRunMeta(context.Background(), tasks.RunMeta{RoomID: "!r", BotKey: "eve"}), "s1", "rules for eve", "do it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := wait(t, r, id)
+	if st.Status != hermes.StatusCompleted || st.Output != "I couldn't start it." || !st.Partial {
+		t.Fatalf("run %+v", st)
+	}
+	if n := len(srv.Requests()); n != 3 {
+		t.Fatalf("%d model calls, want 3 (max_tool_rounds)", n)
+	}
+	if res := srv.Requests()[1].Messages; res[len(res)-1].Content != `{"error":"too many tasks"}` {
+		t.Fatalf("tool result %+v", res[len(res)-1])
+	}
+
+	srv.Handle = func(int, nativetest.Request) nativetest.Reply {
+		return nativetest.Reply{ToolCalls: []nativetest.ToolCall{{ID: "c", Name: "nope", Arguments: `{}`}}}
+	}
+	if st := finish(t, r, "s2", "do it"); st.Status != hermes.StatusFailed || !strings.Contains(st.Error, "tool rounds exhausted") {
+		t.Fatalf("no text at the cap: %+v", st)
+	}
+}
+
+// A bot without workers is a plain chat bot: no tools, no harness block.
+func TestNoWorkersNoTools(t *testing.T) {
+	srv := nativetest.New(t)
+	r, _ := newRunner(t, srv, func(o *Options) { o.Tasks = &fakeTasks{} })
+	finish(t, r, "s1", "hi")
+	req := srv.Requests()[0]
+	if len(req.Tools) != 0 || strings.Contains(string(req.Raw), `"tools"`) || req.Messages[0].Content != persona+"\n\nrules for eve" {
+		t.Fatalf("request %s", req.Raw)
 	}
 }

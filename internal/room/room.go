@@ -21,6 +21,13 @@
 // been quiet long enough, it queues a check-in, and the worker asks one bot
 // to start something (see checkin.go).
 //
+// Native bots delegate work as tasks (see notice.go). Each run carries its
+// room and request on the context (tasks.WithRunMeta). The notices of a
+// bot's ended tasks go into its next run, whatever started that run; when a
+// task ends, a notice item is also queued, and if the notices are still
+// undelivered when the worker reaches it, the bot gets a turn of its own to
+// report, posted as a reply to the message that asked for the task.
+//
 // The user's commands (/reset, /explain) are never recorded as conversation.
 // They go through the same worker queue, so they never race a turn, and they
 // are never coalesced away by a later message.
@@ -48,6 +55,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/matrixio"
 	"github.com/ziliding/hermes-roomd/internal/media"
 	"github.com/ziliding/hermes-roomd/internal/roster"
+	"github.com/ziliding/hermes-roomd/internal/tasks"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 	"github.com/ziliding/hermes-roomd/internal/turns"
 )
@@ -122,6 +130,7 @@ type Orchestrator struct {
 	typingTimeout time.Duration
 	typingEvery   time.Duration
 	files         *media.Files // nil: image files named in replies are never read
+	tasks         Tasks        // nil: no bot delegates tasks
 
 	rooms map[string]*worker
 	wg    sync.WaitGroup // room workers and their runs
@@ -192,6 +201,8 @@ type queued struct {
 	result *job
 	// checkIn is a check-in the watcher queued; epoch is the user epoch then.
 	checkIn *checkInReq
+	// notice: a task of this bot ended; epoch is the user epoch then.
+	notice *noticeReq
 }
 
 // Options configures New. Each room comes from RoomSpecs; the rooms listed
@@ -213,6 +224,9 @@ type Options struct {
 	// Files reads image files a reply names (MEDIA: tags, bare paths), only
 	// from the allowed directories. nil: never.
 	Files *media.Files
+	// Tasks supplies the notices of delegated tasks and the running ones.
+	// nil: no bot delegates.
+	Tasks Tasks
 
 	Rooms           []string
 	Roster          *roster.Roster
@@ -233,7 +247,7 @@ func New(o Options) *Orchestrator {
 		log: o.Log, now: time.Now, rooms: map[string]*worker{},
 		runTimeout: or0(o.RunTimeout, DefaultRunTimeout), pollInterval: or0(o.PollInterval, DefaultPollInterval),
 		typingTimeout: or0(o.TypingTimeout, DefaultTypingTimeout), typingEvery: or0(o.TypingEvery, DefaultTypingEvery),
-		files: o.Files,
+		files: o.Files, tasks: o.Tasks,
 	}
 	specs := append([]RoomSpec{}, o.RoomSpecs...)
 	for _, r := range o.Rooms {
@@ -400,6 +414,9 @@ func (o *Orchestrator) work(ctx context.Context, w *worker) {
 		case q.checkIn != nil:
 			o.runCheckIn(ctx, w, q)
 			continue
+		case q.notice != nil:
+			o.runNotice(ctx, w, q)
+			continue
 		}
 		// Results that ended before this message are posted first (with no
 		// reaction: the user has spoken), so a bot whose result is queued is
@@ -460,6 +477,7 @@ func (o *Orchestrator) results(ctx context.Context, w *worker) (trig turns.Trigg
 // that started the task. It returns the trigger for the posted message.
 func (o *Orchestrator) postResult(ctx context.Context, w *worker, j *job) (turns.Trigger, bool) {
 	text, out := o.finish(ctx, w, j, true)
+	o.queueNotice(w, j.bot) // notices that waited for the bot to be free
 	if out != spoke {
 		return turns.Trigger{}, false
 	}
@@ -905,6 +923,9 @@ type job struct {
 	resets  int64            // w.resets when the run started
 	start   time.Time
 
+	noticeIDs   []string // task notices in the input, delivered on success
+	postReplyTo string   // a foreground reply is posted as a reply to this event
+
 	steers    chan steerReq
 	polling   chan struct{} // closed once the run has ended: no more steers
 	done      chan struct{} // closed when the result is ready for the worker
@@ -930,6 +951,12 @@ type steerReq struct {
 // req is the message that started the chain: a background result replies
 // to it, and other bots are told the bot is working on it.
 func (o *Orchestrator) speak(ctx context.Context, w *worker, botKey, instruction string, req matrixio.Message) (string, outcome) {
+	return o.speakReplying(ctx, w, botKey, instruction, req, "")
+}
+
+// speakReplying is speak, posting a foreground reply as a Matrix reply to
+// replyTo when that is set.
+func (o *Orchestrator) speakReplying(ctx context.Context, w *worker, botKey, instruction string, req matrixio.Message, replyTo string) (string, outcome) {
 	roomID := w.id
 	resets := w.resets.Load()
 	bot, ok := w.bots[botKey]
@@ -993,14 +1020,25 @@ func (o *Orchestrator) speak(ctx context.Context, w *worker, botKey, instruction
 	if w.memory != nil {
 		memory, memIDs = w.memory.Block(ctx, roomID, sid)
 	}
+	var notices string
+	var noticeIDs []string
+	if o.tasks != nil {
+		var pending []transcript.Task
+		notices, pending = o.tasks.Notices(ctx, roomID, botKey)
+		for _, t := range pending {
+			noticeIDs = append(noticeIDs, t.ID)
+		}
+	}
 	start := o.now()
-	framed := FrameStatus(delta, person.Display, instruction, memory, w.busyStatus(botKey))
+	status := joinLines(w.busyStatus(botKey), o.taskStatus(ctx, w, botKey))
+	framed := FrameNotices(delta, person.Display, instruction, memory, status, notices)
 	att := o.images(ctx, w, bot.Poster, botKey, person.MXID, fresh, log)
-	runID, err := bot.Hermes.Start(ctx, sid, bot.System, att.input(framed), att.images...)
+	runCtx := tasks.WithRunMeta(ctx, o.runMeta(w, botKey, req))
+	runID, err := bot.Hermes.Start(runCtx, sid, bot.System, att.input(framed), att.images...)
 	if errors.Is(err, hermes.ErrRejected) && len(att.images) > 0 {
 		log.Warn("hermes refused the run with images; retrying without them", "err", err)
 		att = att.withoutImages(w, botKey)
-		runID, err = bot.Hermes.Start(ctx, sid, bot.System, att.input(framed))
+		runID, err = bot.Hermes.Start(runCtx, sid, bot.System, att.input(framed))
 	}
 	if err != nil {
 		// Cursor stays put: the same delta is offered next time.
@@ -1009,6 +1047,7 @@ func (o *Orchestrator) speak(ctx context.Context, w *worker, botKey, instruction
 	}
 	j := &job{
 		bot: botKey, runID: runID, sid: sid, upTo: upTo, imgSeq: att.lastSeq, delta: delta, memIDs: memIDs,
+		noticeIDs: noticeIDs, postReplyTo: replyTo,
 		req: req, replyTo: req.EventID, request: o.describeRequest(w, req), resets: resets, start: start,
 		steers: make(chan steerReq), polling: make(chan struct{}), done: make(chan struct{}), announced: make(chan struct{}),
 	}
@@ -1207,6 +1246,9 @@ func (o *Orchestrator) finish(ctx context.Context, w *worker, j *job, background
 	if w.memory != nil {
 		w.memory.Delivered(j.sid, j.memIDs)
 	}
+	if o.tasks != nil {
+		o.tasks.Delivered(ctx, j.noticeIDs)
+	}
 	if reply.Silent {
 		log.Info("bot stayed silent")
 		return "", silent
@@ -1227,6 +1269,8 @@ func (o *Orchestrator) finish(ctx context.Context, w *worker, j *job, background
 	} else if w.resets.Load() != j.resets {
 		log.Info("discarding a reply from before /reset")
 		return "", silent
+	} else {
+		replyTo = j.postReplyTo
 	}
 	posted, ok := o.post(ctx, w, botKey, reply.Text, replyTo, log)
 	if !ok {
@@ -1362,6 +1406,13 @@ func FrameMemory(delta, self, instruction, memory string) string {
 // bots are busy with a background task), placed after the messages. It
 // describes now, so it is never recorded in the transcript.
 func FrameStatus(delta, self, instruction, memory, status string) string {
+	return FrameNotices(delta, self, instruction, memory, status, "")
+}
+
+// FrameNotices is FrameStatus plus the notices of the bot's ended tasks,
+// under their own heading after the status, so they are never read as
+// chat messages.
+func FrameNotices(delta, self, instruction, memory, status, notices string) string {
 	var b strings.Builder
 	if memory != "" {
 		b.WriteString(memory)
@@ -1374,6 +1425,9 @@ func FrameStatus(delta, self, instruction, memory, status string) string {
 	}
 	if status != "" {
 		b.WriteString(status + "\n\n")
+	}
+	if notices != "" {
+		b.WriteString("Notices from the chat system (not messages from anyone in the chat):\n\n" + notices + "\n\n")
 	}
 	if instruction != "" {
 		b.WriteString(instruction + "\n\n")

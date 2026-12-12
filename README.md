@@ -227,20 +227,52 @@ on an OpenAI-compatible endpoint and keeps its session history itself, in
 delta, memory block and commands.
 
 - **System message:** the persona file, a blank line, then the room's rules
-  for that bot. It is the same on every call, so the endpoint's prompt cache
-  stays warm.
-- **History:** each completed turn stores the bot's input and its reply. A
-  failed or stopped turn stores nothing, and its input is sent again next
-  time. At `history.max_messages` the oldest messages are dropped down to
+  for that bot, then (for a bot with workers) a fixed block explaining its
+  tools. It is the same on every call, so the endpoint's prompt cache stays
+  warm.
+- **History:** each completed turn stores the bot's input, its tool calls
+  and their results, and its reply. A failed or stopped turn stores
+  nothing, and its input is sent again next time. At `history.max_messages` the oldest messages are dropped down to
   `history.drop_to` in one step, starting at an input. `!reset` starts a new,
   empty session. Sessions idle for 30 days are deleted at startup.
 - **Images:** with `vision: true` they go to the model and are stored as a
   one-line note each; with `vision: false` the turn is retried with the
   images as notes, as when a Hermes profile refuses them.
-- **No steering:** a turn is one model call, so a message sent during it
+- **No steering:** a turn takes seconds, so a message sent during it
   reaches the bot on its next turn.
-- **No tools yet.** Delegating work to tool-using workers is planned in
-  [docs/design/native-backend.md](docs/design/native-backend.md).
+
+#### Delegating work to workers
+
+A native bot never runs tools itself. A bot with `native.workers` gets
+three tools that hand work to a **worker**, a Hermes profile with tools and
+skills and no persona, defined under the top-level `workers:` block:
+
+- `delegate` starts a task and returns its id at once; the bot answers and
+  the room goes on while the worker runs. The worker gets the task text and
+  one line naming who asked, nothing else from the chat, and the worker's
+  `instructions_file` as its rules (`deploy/rules/worker.md` is a starting
+  point). With several workers the bot chooses one by its `description`.
+- `get_delegate_result` reads a task's status and full report;
+  `cancel_delegate` stops a running task.
+- When a task ends, its notice (`<task-notice>`, with the request, the task
+  and the worker's report, cut to `tasks.result_inline_chars`) goes into
+  the bot's next turn, under its own heading after the chat messages. If no
+  turn of that bot carried it by the time the room is free, the bot gets a
+  turn of its own to report, posted as a reply to the message that asked.
+  The others may react to it, under `max_bot_turns`. A turn that fails
+  offers the notice again; a cancelled task has none.
+- A worker that needs a decision ends its report with
+  `NEEDS_INPUT: <question>`; the bot asks the user and passes the answer on
+  with `delegate(follow_up_of: <task id>)`, which continues in the same
+  worker session.
+- Every bot sees the tasks running in its room in its status, so it doesn't
+  delegate a task twice or take on another bot's.
+- Tasks live in `state_db`. After a restart roomd polls the running ones
+  again; a task whose run the worker no longer knows, or whose worker was
+  removed from the config, ends as `lost`, with a notice.
+
+The design, the probe results behind the tool prompt, and what comes next
+are in [docs/design/native-backend.md](docs/design/native-backend.md).
 
 ### Commands
 
@@ -342,7 +374,8 @@ deploy/roomd.yaml           your config (git-ignored)
 deploy/roomd.env.example    secrets template (committed)
 deploy/roomd.env            your secrets (git-ignored)
 deploy/rules/               group rules; {{name}} {{user}} {{others}} are filled in per bot
-                            (only rules.md, the default, is committed; per-room rules files are git-ignored)
+                            (rules.md, the default, and worker.md, the worker rules, are committed;
+                            per-room rules files are git-ignored)
 deploy/personas/            persona files of native bots (git-ignored)
 deploy/deploy.sh            builds and installs roomd on the homelab (mise run deploy)
 deploy/roomd.service        systemd user unit
@@ -375,8 +408,18 @@ deploy/roomd.service        systemd user unit
     [Native bots](#native-bots));
   - `native.*` for a native bot: `base_url` (including `/v1`), `model`,
     `key_env`, `persona_file`, `temperature`, `max_tokens`, `vision`,
-    `history.max_messages`, `history.drop_to`;
+    `history.max_messages`, `history.drop_to`, `workers` (names from
+    `workers:`; empty: no tools), `max_tool_rounds` (model calls per turn,
+    default 4), `max_open_tasks` (running tasks per bot, default 3);
   - `blurb`.
+- **`workers.<name>`:** `type` (`hermes`, the default and only type),
+  `description` (one line the bot's model reads to choose a worker),
+  `base_url` (the Hermes profile), `key_env`, `model` (optional),
+  `instructions_file`, `timeout` (default 30m; then the run is stopped and
+  the task fails). Names match `[a-z][a-z0-9_]*`.
+- **`tasks`:** `poll_every` (default 5s), `result_inline_chars` (the most
+  report text a notice carries, default 4000), `result_max_chars` (the most
+  `get_delegate_result` returns, default 8000).
 - **`router`:** `enabled`, `base_url` (including `/v1`), `model`, `key_env`,
   `timeout`, `window`, `json_mode`, `log_file`.
 - **`check_in`:** `enabled`, `after`, `jitter`, `quiet_hours`, `timezone`,
@@ -438,7 +481,8 @@ roomd refuses to start on:
 - duplicate display names or room ids, or a room alias instead of a room id;
 - a listener outside its room's cast;
 - a token that belongs to another user (`whoami`);
-- an encrypted room, or a listener that isn't joined to its room;
+- an encrypted room, or a bot that hasn't joined one of its rooms (an invite it
+  hasn't accepted counts as not joined: roomd never accepts invites);
 - a `media_dirs` entry that doesn't exist on the host it runs on.
 
 `roomd -check -config <file>` runs the same config validation and exits.
@@ -556,7 +600,7 @@ cmd/roomd             wiring, config load, sync loops, signals
 cmd/routereval        replays labelled router calls against candidate models (evals/)
 internal/config       YAML → validated config; secrets from env
 internal/matrixio     per-bot senders, media download and the /sync listener
-internal/transcript   SQLite: messages, cursors, generations, steered messages, retain cursors
+internal/transcript   SQLite: messages, cursors, generations, steered messages, retain cursors, native history, tasks
 internal/roster       who is who; addressee and pill detection
 internal/contextbuild delta → <msg from="Name"> elements, mention rewriting
 internal/silence      silence-marker detection
@@ -566,7 +610,8 @@ internal/commands     !reset, !explain and !continue parsing
 internal/checkin      check-in schedule: quiet hours, jitter, the opener's instruction
 internal/media        inline images and MEDIA: tags out of replies; long-text splitting
 internal/hermes       Runs API client (start, poll, steer, stop); hermestest is a fake server
-internal/native       backend native: model client, system message, session history; nativetest is a fake endpoint
+internal/native       backend native: model client, system message, session history, the tool loop; nativetest is a fake endpoint
+internal/tasks        delegated tasks: worker runs, polling, recovery after a restart, notices
 internal/hindsight    Hindsight HTTP client (recall, retain, banks)
 internal/memory       recall block and once-per-conversation retain
 internal/room         the orchestrator: one worker per room, the turn chain, background runs, check-ins

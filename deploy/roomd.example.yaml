@@ -70,7 +70,8 @@ bots:
     blurb: "One-line character description"
   # A bot with backend: native has no Hermes profile: roomd calls its model
   # directly, with the persona file, then the room's rules, as the system
-  # message, and keeps its session history in state_db.
+  # message, and keeps its session history in state_db. With workers it can
+  # hand work that needs tools to them (workers: below).
   # eve:
   #   display: Eve
   #   mxid: "@eve:example.com"
@@ -87,7 +88,27 @@ bots:
   #     # history:                               # at max_messages, drop the oldest down to drop_to
   #     #   max_messages: 60
   #     #   drop_to: 30
+  #     workers: [general]                       # from workers: below; leave out for a bot without tools
+  #     # max_tool_rounds: 4                     # model calls per turn, tool rounds included
+  #     # max_open_tasks: 3                      # running tasks per bot, all workers together
   #   blurb: "One-line character description"
+
+# Workers do the work native bots delegate: each is a Hermes profile with
+# tools and skills and no persona. A bot lists the ones it may use under
+# native.workers. The worker gets the task text and who asked, never the chat.
+# workers:
+#   general:
+#     type: hermes                               # the only type
+#     description: "General helper: look things up, read files, run commands, check services."
+#     base_url: http://127.0.0.1:8642/p/worker   # the profile, selected by URL
+#     key_env: ROOMD_WORKER_API_KEY
+#     instructions_file: rules/worker.md         # relative to this file; sent as the run's instructions
+#     # model: ""                                # optional, as for a Hermes bot
+#     # timeout: 30m                             # then the run is stopped and the task fails
+# tasks:                                         # applies to every worker
+#   poll_every: 5s
+#   result_inline_chars: 4000                    # report text a notice carries; longer reports are cut
+#   result_max_chars: 8000                       # the most get_delegate_result returns
 
 # LLM turn router (optional). With enabled: false, or with this
 # block left out, roomd uses the deterministic turn rules only.

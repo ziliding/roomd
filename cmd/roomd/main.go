@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/room"
 	"github.com/ziliding/hermes-roomd/internal/roster"
 	"github.com/ziliding/hermes-roomd/internal/router"
+	"github.com/ziliding/hermes-roomd/internal/tasks"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 	"github.com/ziliding/hermes-roomd/internal/turns"
 )
@@ -77,6 +79,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	defer store.Close()
 
 	keys := cfg.BotKeys()
+	mgr := newTasks(cfg, store, log)
 	runnerFor := map[string]room.Runner{}
 	senders := map[string]*matrixio.Sender{}
 	for _, k := range keys {
@@ -86,7 +89,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 			return fmt.Errorf("bot %s: %w", k, err)
 		}
 		senders[k] = s
-		runnerFor[k] = newRunner(b, store, log)
+		runnerFor[k] = newRunner(cfg, b, store, mgr, log)
 	}
 	if n, err := store.PruneNative(ctx, time.Now().Add(-nativeSessionTTL)); err != nil {
 		log.Warn("pruning idle native sessions", "err", err)
@@ -94,13 +97,18 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		log.Info("pruned idle native sessions", "messages", n)
 	}
 
-	// One /sync loop per listener bot, for the rooms that bot listens to.
-	groups := cfg.ListenerGroups()
-	for listener, rooms := range groups {
-		if err := matrixio.CheckRooms(ctx, senders[listener].Client(), rooms); err != nil {
-			return err
+	// Every bot must have joined each of its rooms, and none may be encrypted.
+	var roomErrs []error
+	for _, k := range keys {
+		if rooms := cfg.RoomsOf(k); len(rooms) > 0 {
+			roomErrs = append(roomErrs, matrixio.CheckRooms(ctx, senders[k].Client(), rooms))
 		}
 	}
+	if err := errors.Join(roomErrs...); err != nil {
+		return err
+	}
+	// One /sync loop per listener bot, for the rooms that bot listens to.
+	groups := cfg.ListenerGroups()
 	if cfg.Router.Enabled {
 		if missing := cfg.MissingBlurbs(); len(missing) > 0 {
 			log.Warn("router: these bots have no real blurb, so the router cannot tell them apart; write one line about each character in roomd.yaml",
@@ -123,10 +131,15 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		routerLog = f
 	}
 	specs, retainers := buildRooms(cfg, store, posters, runners, routerLog, uint64(time.Now().UnixNano()), log)
-	orch := room.New(room.Options{Store: store, RoomSpecs: specs, MaxDeltaLines: cfg.MaxDeltaLines, Log: log, RunTimeout: cfg.HermesTimeout, Files: files})
+	orch := room.New(room.Options{Store: store, RoomSpecs: specs, MaxDeltaLines: cfg.MaxDeltaLines, Log: log,
+		RunTimeout: cfg.HermesTimeout, Files: files, Tasks: mgr})
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	mgr.OnEnd(orch.TaskEnded)
+	if err := mgr.Start(ctx); err != nil {
+		return err
+	}
 	done := make(chan struct{})
 	go func() {
 		orch.Run(ctx)
@@ -164,30 +177,51 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	cancel()
 	<-done
 	<-retainDone
+	mgr.Wait()
 	return firstErr
 }
 
-// buildRooms builds each room's cast, rules, turn engine and memory from the
-// config: one roster per room (the user plus that room's bots), the room's
-// rules rendered per bot, a decider over that cast with the room's
-// max_bot_turns, and recall/retain against the room's own bank.
 // nativeSessionTTL: a native session idle this long is deleted at startup.
 const nativeSessionTTL = 30 * 24 * time.Hour
 
+// newTasks returns the manager of delegated tasks, with one Hermes client
+// per configured worker. It exists even with no workers, so tasks left
+// running by a removed worker still end (lost) with a notice.
+func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) *tasks.Manager {
+	workers := map[string]tasks.Worker{}
+	for _, name := range cfg.WorkerNames() {
+		wk := cfg.Workers[name]
+		workers[name] = tasks.Worker{Name: name, Description: wk.Description, Instructions: wk.Instructions,
+			Timeout: wk.Timeout, Runner: hermes.New(wk.BaseURL, wk.Key, wk.Model)}
+	}
+	return tasks.New(tasks.Options{Store: store, Workers: workers, PollEvery: cfg.Tasks.PollEvery,
+		InlineChars: cfg.Tasks.ResultInlineChars, MaxChars: cfg.Tasks.ResultMaxChars, Log: log})
+}
+
 // newRunner returns the backend that writes a bot's replies.
-func newRunner(b *config.Bot, store *transcript.Store, log *slog.Logger) room.Runner {
+func newRunner(cfg *config.Config, b *config.Bot, store *transcript.Store, mgr *tasks.Manager, log *slog.Logger) room.Runner {
 	if b.Backend != config.BackendNative {
 		return hermes.New(b.Hermes.BaseURL, b.Hermes.Key, b.Hermes.Model)
 	}
 	n := b.Native
 	c := native.NewClient(n.BaseURL, n.Key, n.Model)
 	c.Temperature, c.MaxTokens = n.Temperature, n.MaxTokens
+	var workers []native.WorkerInfo
+	for _, name := range n.Workers {
+		workers = append(workers, native.WorkerInfo{Name: name, Description: cfg.Workers[name].Description})
+	}
 	return native.New(native.Options{
 		Client: c, History: store, Persona: n.Persona, Vision: n.Vision,
 		MaxMessages: n.History.MaxMessages, DropTo: n.History.DropTo, Log: log.With("bot", b.Key),
+		Bot: b.Key, UserName: cfg.UserDisplay, Workers: workers, Tasks: mgr,
+		MaxToolRounds: n.MaxToolRounds, MaxOpenTasks: n.MaxOpenTasks,
 	})
 }
 
+// buildRooms builds each room's cast, rules, turn engine and memory from the
+// config: one roster per room (the user plus that room's bots), the room's
+// rules rendered per bot, a decider over that cast with the room's
+// max_bot_turns, and recall/retain against the room's own bank.
 func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]room.Poster, runners map[string]room.Runner,
 	routerLog io.Writer, seed uint64, log *slog.Logger) ([]room.RoomSpec, []*memory.Retainer) {
 	blurbs := map[string]string{}

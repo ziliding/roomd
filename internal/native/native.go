@@ -6,18 +6,26 @@
 // driven exactly like a Hermes one: Start returns a run id at once, the run
 // goes on in a goroutine, and Status reports it until it ends.
 //
-//   - The system message is the persona, a blank line, then the
-//     instructions the orchestrator passes (the room's rules for this bot).
-//     Both are fixed per bot and room, so it is byte-identical on every
-//     call and the endpoint's prefix cache stays warm.
+//   - The system message is the persona, a blank line, the instructions the
+//     orchestrator passes (the room's rules for this bot) and, for a bot
+//     with workers, the harness block that explains the tools. All of it is
+//     fixed per bot and room, as is the tool list, so every call starts with
+//     the same bytes and the endpoint's prefix cache stays warm.
+//   - A bot with workers is offered three tools: delegate,
+//     get_delegate_result and cancel_delegate (see internal/tasks). A run
+//     calls the model, runs the tool calls it asks for, and calls it again,
+//     at most MaxToolRounds times in all. If the last allowed answer still
+//     asks for tools, its text is the reply (marked partial), or the run
+//     fails when it has none.
 //   - A session's history is stored only when its run completes: the user
-//     message (images replaced by a one-line note each) and the reply. A
+//     message (images replaced by a one-line note each), every assistant
+//     message with its tool calls, every tool result, and the reply. A
 //     failed or stopped run stores nothing, so the orchestrator offers the
-//     same input again next time.
+//     same input again next time. Tasks it delegated keep running.
 //   - With Vision off, a run with images is refused with hermes.ErrRejected;
 //     the orchestrator then retries it with the images as notes.
-//   - Steering is always refused: a run is one model call. Runs live in this
-//     process only, so none is ever unknown after a restart.
+//   - Steering is always refused. Runs live in this process only, so none is
+//     ever unknown after a restart.
 package native
 
 import (
@@ -31,6 +39,7 @@ import (
 	"time"
 
 	"github.com/ziliding/hermes-roomd/internal/hermes"
+	"github.com/ziliding/hermes-roomd/internal/tasks"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 )
 
@@ -55,11 +64,26 @@ type Options struct {
 	MaxMessages int    // see transcript.Store.AppendNative
 	DropTo      int
 	Log         *slog.Logger
+
+	// Bot is the bot's key; its tasks are filed under it.
+	Bot string
+	// UserName fills {{user}} in the harness block.
+	UserName string
+	// Workers the bot may delegate to. Empty, or Tasks nil: no tools.
+	Workers       []WorkerInfo
+	Tasks         Tasks
+	MaxToolRounds int // model calls per run, tool rounds included (default 4)
+	MaxOpenTasks  int // running tasks per bot (0: no limit)
 }
+
+// DefaultMaxToolRounds is MaxToolRounds when it is left 0.
+const DefaultMaxToolRounds = 4
 
 // Runner runs one native bot's turns.
 type Runner struct {
-	o Options
+	o       Options
+	tools   []Tool // nil: a plain chat bot
+	harness string // "" without tools
 
 	mu   sync.Mutex
 	runs map[string]*run
@@ -77,13 +101,28 @@ func New(o Options) *Runner {
 	if o.Log == nil {
 		o.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Runner{o: o, runs: map[string]*run{}}
+	if o.MaxToolRounds <= 0 {
+		o.MaxToolRounds = DefaultMaxToolRounds
+	}
+	r := &Runner{o: o, runs: map[string]*run{}}
+	if len(o.Workers) > 0 && o.Tasks != nil {
+		r.tools = toolSchemas(o.Workers)
+		r.harness = strings.ReplaceAll(harness, "{{user}}", o.UserName)
+	}
+	return r
 }
 
 // System is the system message for a run with these instructions.
 func (r *Runner) System(instructions string) string {
-	return r.o.Persona + "\n\n" + instructions
+	s := r.o.Persona + "\n\n" + instructions
+	if r.harness != "" {
+		s += "\n\n" + r.harness
+	}
+	return s
 }
+
+// Tools is the tool list offered on every call (nil: none).
+func (r *Runner) Tools() []Tool { return r.tools }
 
 // Start begins a run on sessionID and returns its id at once.
 func (r *Runner) Start(ctx context.Context, sessionID, instructions, input string, images ...hermes.Image) (string, error) {
@@ -103,6 +142,7 @@ func (r *Runner) Start(ctx context.Context, sessionID, instructions, input strin
 
 func (r *Runner) execute(ctx context.Context, id, sessionID, system, input string, images []hermes.Image) {
 	log := r.o.Log.With("run", id, "session", sessionID)
+	meta, haveMeta := tasks.MetaFrom(ctx)
 	stored, err := r.o.History.NativeHistory(ctx, sessionID)
 	if err != nil {
 		r.fail(ctx, id, fmt.Errorf("loading history: %w", err))
@@ -119,35 +159,60 @@ func (r *Runner) execute(ctx context.Context, id, sessionID, system, input strin
 		msgs = append(msgs, m)
 	}
 	msgs = append(msgs, Message{Role: "user", Content: input, Images: images})
+	// What this run adds to the session, in the form it is stored.
+	added := []Message{{Role: "user", Content: withImageNotes(input, images)}}
 
 	start := time.Now()
-	ans, err := r.o.Client.Chat(ctx, msgs)
-	if err != nil {
-		r.fail(ctx, id, err)
-		return
+	var ans Answer
+	for round := 1; ; round++ {
+		ans, err = r.o.Client.Chat(ctx, msgs, r.tools)
+		if err != nil {
+			r.fail(ctx, id, err)
+			return
+		}
+		log.Info("native: model answered", "round", round, "history", len(stored), "chars", len(ans.Content),
+			"tool_calls", len(ans.ToolCalls), "finish", ans.FinishReason, "took", time.Since(start).Round(time.Millisecond))
+		if len(ans.ToolCalls) == 0 || r.tools == nil {
+			break
+		}
+		if round >= r.o.MaxToolRounds {
+			if ans.Content == "" {
+				r.fail(ctx, id, fmt.Errorf("tool rounds exhausted (%d model calls)", round))
+				return
+			}
+			log.Warn("native: tool rounds exhausted; the reply is the last answer's text", "rounds", round)
+			ans.FinishReason = "length" // a partial reply
+			break
+		}
+		asked := Message{Role: "assistant", Content: ans.Content, ToolCalls: ans.ToolCalls}
+		msgs, added = append(msgs, asked), append(added, asked)
+		for _, call := range ans.ToolCalls {
+			if ctx.Err() != nil {
+				return // stopped: Stop has set the status
+			}
+			out := r.callTool(ctx, meta, haveMeta, call)
+			log.Info("native: tool call", "tool", call.Function.Name, "args", call.Function.Arguments, "result", out)
+			res := Message{Role: "tool", Content: out, ToolCallID: call.ID}
+			msgs, added = append(msgs, res), append(added, res)
+		}
 	}
-	log.Info("native: model answered", "history", len(stored), "chars", len(ans.Content),
-		"finish", ans.FinishReason, "took", time.Since(start).Round(time.Millisecond))
+	added = append(added, Message{Role: "assistant", Content: ans.Content})
 
-	user, err := json.Marshal(Message{Role: "user", Content: withImageNotes(input, images)})
-	if err != nil {
-		r.fail(ctx, id, err)
-		return
-	}
-	reply, err := json.Marshal(Message{Role: "assistant", Content: ans.Content})
-	if err != nil {
-		r.fail(ctx, id, err)
-		return
+	rows := make([]transcript.NativeMessage, 0, len(added))
+	for _, m := range added {
+		body, err := json.Marshal(m)
+		if err != nil {
+			r.fail(ctx, id, err)
+			return
+		}
+		rows = append(rows, transcript.NativeMessage{Role: m.Role, Body: string(body)})
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if ctx.Err() != nil {
 		return // stopped: Stop has set the status, and nothing is stored
 	}
-	err = r.o.History.AppendNative(ctx, sessionID,
-		[]transcript.NativeMessage{{Role: "user", Body: string(user)}, {Role: "assistant", Body: string(reply)}},
-		r.o.MaxMessages, r.o.DropTo)
-	if err != nil {
+	if err := r.o.History.AppendNative(ctx, sessionID, rows, r.o.MaxMessages, r.o.DropTo); err != nil {
 		r.endLocked(id, hermes.Run{Status: hermes.StatusFailed, Error: "storing history: " + err.Error()})
 		return
 	}

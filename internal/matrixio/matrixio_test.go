@@ -16,22 +16,31 @@ import (
 )
 
 func TestCheckRooms(t *testing.T) {
+	const room = "!K2xh2cckIpNY0GU1mLjjGKFzK9MS1veWcGbeKysPcoU"
 	tests := []struct {
 		name    string
+		joined  string // the joined_rooms list
 		status  int
 		body    string
 		wantErr string // "" = ok
 	}{
-		{"unencrypted (no state event)", 404, `{"errcode":"M_NOT_FOUND","error":"not found"}`, ""},
-		{"encrypted", 200, `{"algorithm":"m.megolm.v1.aes-sha2"}`, "end-to-end encrypted"},
-		{"listener not joined", 403, `{"errcode":"M_FORBIDDEN","error":"not in room"}`, "not joined"},
+		{"unencrypted (no state event)", `["` + room + `"]`, 404, `{"errcode":"M_NOT_FOUND","error":"not found"}`, ""},
+		{"encrypted", `["` + room + `"]`, 200, `{"algorithm":"m.megolm.v1.aes-sha2"}`, "end-to-end encrypted"},
+		{"listener not joined", `["` + room + `"]`, 403, `{"errcode":"M_FORBIDDEN","error":"not in room"}`, "not joined"},
+		// An invited bot: the server answers the state read with 404, which
+		// alone would pass for an unencrypted room.
+		{"invited only", `["!other"]`, 404, `{"errcode":"M_NOT_FOUND","error":"not found"}`, "has not joined it"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var path string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				path = r.URL.EscapedPath()
 				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/joined_rooms") {
+					io.WriteString(w, `{"joined_rooms":`+tt.joined+`}`)
+					return
+				}
+				path = r.URL.EscapedPath()
 				w.WriteHeader(tt.status)
 				io.WriteString(w, tt.body)
 			}))
@@ -40,8 +49,8 @@ func TestCheckRooms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = CheckRooms(context.Background(), cli, []string{"!K2xh2cckIpNY0GU1mLjjGKFzK9MS1veWcGbeKysPcoU"})
-			if !strings.Contains(path, "/state/m.room.encryption") {
+			err = CheckRooms(context.Background(), cli, []string{room})
+			if tt.joined != `["!other"]` && !strings.Contains(path, "/state/m.room.encryption") {
 				t.Errorf("unexpected request path %q", path)
 			}
 			if tt.wantErr == "" {
