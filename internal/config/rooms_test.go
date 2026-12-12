@@ -12,8 +12,6 @@ import (
 const threeBots = `
 homeserver: http://127.0.0.1:8008
 user: "@alex:example.com"
-max_bot_turns: 2
-listener: ada
 bots:
   ada:   { display: Ada,   mxid: "@ada:example.com",   access_token_env: T_ADA,   hermes: { base_url: "http://h/p/ada",   key_env: K_ADA } }
   cleo:    { display: Cleo,    mxid: "@cleo:example.com",    access_token_env: T_CLEO,    hermes: { base_url: "http://h/p/cleo",    key_env: K_CLEO } }
@@ -29,8 +27,9 @@ rooms:
   - id: "!lounge:example.com"
     name: lounge
     bots: [cleo, bram]
-    listener: bram
+    notifier: cleo
     max_bot_turns: 3
+    rules_file: rules/lounge.md
     memory: { bank_id: roomd-lounge, retain: { idle_minutes: 10 } }
   - id: "!duo:example.com"
     bots: [cleo, bram]
@@ -41,21 +40,19 @@ rooms:
 	}
 	plain, lounge, duo := c.Rooms[0], c.Rooms[1], c.Rooms[2]
 	if plain.ID != "!plain:example.com" || !reflect.DeepEqual(plain.Bots, []string{"ada", "bram", "cleo"}) ||
-		plain.Listener != "ada" || plain.MaxBotTurns != 2 || plain.Label() != plain.ID {
+		plain.Notifier != "ada" || plain.MaxBotTurns != DefaultMaxBotTurns || plain.RulesFile != DefaultRulesFile ||
+		time.Duration(*plain.BackgroundAfter) != DefaultBackgroundAfter || plain.Label() != plain.ID {
 		t.Fatalf("plain room defaults: %+v", plain)
 	}
-	if !reflect.DeepEqual(lounge.Bots, []string{"bram", "cleo"}) || lounge.Listener != "bram" || lounge.MaxBotTurns != 3 || lounge.Label() != "lounge" {
+	if !reflect.DeepEqual(lounge.Bots, []string{"bram", "cleo"}) || lounge.Notifier != "cleo" || lounge.MaxBotTurns != 3 ||
+		lounge.RulesFile != "rules/lounge.md" || lounge.Label() != "lounge" {
 		t.Fatalf("lounge overrides: %+v", lounge)
 	}
-	if duo.Listener != "bram" {
-		t.Fatalf("duo listener %q: the top-level listener (ada) is not in its cast, so the first cast bot listens", duo.Listener)
+	if duo.Notifier != "bram" {
+		t.Fatalf("duo notifier %q, want its first cast bot", duo.Notifier)
 	}
 	if !reflect.DeepEqual(c.RoomIDs(), []string{"!plain:example.com", "!lounge:example.com", "!duo:example.com"}) {
 		t.Fatalf("RoomIDs %v", c.RoomIDs())
-	}
-	want := map[string][]string{"ada": {"!plain:example.com"}, "bram": {"!lounge:example.com", "!duo:example.com"}}
-	if got := c.ListenerGroups(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("ListenerGroups %v, want %v (one sync loop per distinct listener)", got, want)
 	}
 }
 
@@ -92,8 +89,9 @@ func TestRoomValidation(t *testing.T) {
 	tests := []struct{ name, rooms, wantErr string }{
 		{"unknown bot", `[{id: "!a:z", bots: [ada, dex]}]`, `"dex" is not a bot key`},
 		{"bot twice", `[{id: "!a:z", bots: [ada, ada]}]`, `"ada" listed twice`},
-		{"listener not in cast", `[{id: "!a:z", bots: [cleo], listener: ada}]`, `listener "ada" is not in the room's bots`},
-		{"listener unknown", `[{id: "!a:z", listener: dex}]`, `listener "dex" is not a bot key`},
+		{"notifier not in cast", `[{id: "!a:z", bots: [cleo], notifier: ada}]`, `notifier "ada" is not in the room's bots`},
+		{"notifier unknown", `[{id: "!a:z", notifier: dex}]`, `notifier "dex" is not a bot key`},
+		{"old listener key", `[{id: "!a:z", listener: ada}]`, "listener is now called notifier"},
 		{"duplicate id", `["!a:z", {id: "!a:z", name: again}]`, `"!a:z" listed twice`},
 		{"alias", `[{id: "#lounge:z"}]`, "is not a room id"},
 		{"bad max turns", `[{id: "!a:z", max_bot_turns: -1}]`, "max_bot_turns must be >= 1"},
@@ -126,12 +124,15 @@ memory: {enabled: true, api_url: "http://localhost:8888", retain: {enabled: fals
 
 func TestRoomRulesFile(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "rules"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	write := func(name, body string) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write("rules.md", "default rules for {{name}}\n")
+	write("rules/rules.md", "default rules for {{name}}\n")
 	write("rules-lounge.md", "lounge rules for {{name}}\n")
 	write("roomd.yaml", threeBots+`
 rooms:
@@ -173,9 +174,6 @@ rooms:
 		wantErr string
 	}{
 		{"default 20s, rooms override", "", []time.Duration{20 * time.Second, 0, 45 * time.Second}, ""},
-		{"top level 0 turns it off", "background_after: 0\n", []time.Duration{0, 0, 45 * time.Second}, ""},
-		{"top level value", "background_after: 10s\n", []time.Duration{10 * time.Second, 0, 45 * time.Second}, ""},
-		{"negative", "background_after: -1s\n", nil, "background_after must be 0 (off)"},
 		{"not below hermes_timeout", "hermes_timeout: 30s\n", nil, "room !slow:example.com: background_after (45s) must be shorter than hermes_timeout"},
 	}
 	for _, tt := range tests {

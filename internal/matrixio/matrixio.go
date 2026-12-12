@@ -1,12 +1,12 @@
 // Package matrixio is roomd's only contact with Matrix: one mautrix client per
 // bot (roomd's own device/token for that account, never the Hermes gateway's)
-// for sending, and a listener that syncs as one of them and turns room events
-// into Messages.
+// for sending and for its own /sync loop (Listen), which turns room events
+// into Messages and accepts the user's invites. Every bot syncs its own rooms,
+// so an event arrives once per bot in the room.
 package matrixio
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -52,7 +52,7 @@ type ImageRef struct {
 }
 
 // ControlKey is the custom content key roomd puts on its own status notices,
-// so the listener can tell them apart from bot speech even when bots post
+// so the sync loops can tell them apart from bot speech even when bots post
 // replies as m.notice too.
 const ControlKey = "roomd.control"
 
@@ -166,7 +166,7 @@ func (s *Sender) Typing(ctx context.Context, roomID string, typing bool, timeout
 }
 
 // SendNotice posts roomd's own status text (not bot speech) as an m.notice
-// tagged with ControlKey, so the listener drops its echo instead of recording
+// tagged with ControlKey, so the sync loops drop its echo instead of recording
 // it as something this bot said.
 func (s *Sender) SendNotice(ctx context.Context, roomID, text string) (string, error) {
 	resp, err := s.cli.SendMessageEvent(ctx, id.RoomID(roomID), event.EventMessage, map[string]any{
@@ -181,58 +181,8 @@ func (s *Sender) SendNotice(ctx context.Context, roomID, text string) (string, e
 	return string(resp.EventID), nil
 }
 
-// Client exposes the underlying mautrix client (the listener reuses one).
+// Client exposes the underlying mautrix client (Listen syncs on it).
 func (s *Sender) Client() *mautrix.Client { return s.cli }
-
-// JoinInvited accepts the pending invites of the bot behind cli to any of
-// rooms that inviter sent, and returns the rooms it joined. Invites to other
-// rooms, and invites from anyone else, are left as they are.
-func JoinInvited(ctx context.Context, cli *mautrix.Client, rooms []string, inviter string) ([]string, error) {
-	joined, err := cli.JoinedRooms(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("listing the rooms %s has joined: %w", cli.UserID, err)
-	}
-	in := map[id.RoomID]bool{}
-	for _, r := range joined.JoinedRooms {
-		in[r] = true
-	}
-	var missing []id.RoomID
-	for _, r := range rooms {
-		if !in[id.RoomID(r)] {
-			missing = append(missing, id.RoomID(r))
-		}
-	}
-	if len(missing) == 0 {
-		return nil, nil
-	}
-	// One sync, no timeline: its invite section names who invited the bot.
-	filter, err := json.Marshal(mautrix.Filter{
-		Room:        &mautrix.RoomFilter{Rooms: missing, Timeline: &mautrix.FilterPart{Limit: 1}},
-		Presence:    &mautrix.FilterPart{NotTypes: []event.Type{{Type: "*"}}},
-		AccountData: &mautrix.FilterPart{NotTypes: []event.Type{{Type: "*"}}},
-	})
-	if err != nil {
-		return nil, err
-	}
-	resp, err := cli.SyncRequest(ctx, 0, "", string(filter), false, event.PresenceOffline)
-	if err != nil {
-		return nil, fmt.Errorf("reading the invites of %s: %w", cli.UserID, err)
-	}
-	var out []string
-	var errs []error
-	for _, r := range missing {
-		inv := resp.Rooms.Invite[r]
-		if inv == nil || inviterOf(inv.State.Events, cli.UserID.String()) != inviter {
-			continue
-		}
-		if _, err := cli.JoinRoomByID(ctx, r); err != nil {
-			errs = append(errs, fmt.Errorf("room %s: %s accepting the invite: %w", r, cli.UserID, err))
-			continue
-		}
-		out = append(out, r.String())
-	}
-	return out, errors.Join(errs...)
-}
 
 // inviterOf returns who sent the invite of user among invite state events.
 func inviterOf(events []*event.Event, user string) string {
@@ -244,14 +194,13 @@ func inviterOf(events []*event.Event, user string) string {
 	return ""
 }
 
-// CheckRooms fails if the bot behind cli has not joined a room (an invite
-// it has not accepted counts as not joined: /sync delivers nothing from such
-// a room; see JoinInvited), or if a room is end-to-end encrypted (roomd
-// cannot read or send encrypted messages).
-func CheckRooms(ctx context.Context, cli *mautrix.Client, rooms []string) error {
+// CheckRooms returns the rooms the bot behind cli has not joined (Listen
+// joins one when the user invites the bot to it), and fails if a joined room
+// is end-to-end encrypted (roomd cannot read or send encrypted messages).
+func CheckRooms(ctx context.Context, cli *mautrix.Client, rooms []string) (notJoined []string, err error) {
 	joined, err := cli.JoinedRooms(ctx)
 	if err != nil {
-		return fmt.Errorf("listing the rooms %s has joined: %w", cli.UserID, err)
+		return nil, fmt.Errorf("listing the rooms %s has joined: %w", cli.UserID, err)
 	}
 	in := map[id.RoomID]bool{}
 	for _, r := range joined.JoinedRooms {
@@ -260,29 +209,36 @@ func CheckRooms(ctx context.Context, cli *mautrix.Client, rooms []string) error 
 	var errs []error
 	for _, r := range rooms {
 		if !in[id.RoomID(r)] {
-			errs = append(errs, fmt.Errorf("room %s: %s has not joined it, and has no invite from the configured user (or the room id is wrong); invite it from your account, or join it as %s", r, cli.UserID, cli.UserID))
+			notJoined = append(notJoined, r)
 			continue
 		}
-		var enc event.EncryptionEventContent
-		err := cli.StateEvent(ctx, id.RoomID(r), event.StateEncryption, "", &enc)
-		switch {
-		case err == nil && enc.Algorithm != "":
-			errs = append(errs, fmt.Errorf("room %s is end-to-end encrypted (%s); roomd only works in unencrypted rooms, and encryption cannot be turned off, so create a new room with encryption disabled", r, enc.Algorithm))
-		case err == nil, errors.Is(err, mautrix.MNotFound):
-			// unencrypted
-		case errors.Is(err, mautrix.MForbidden):
-			errs = append(errs, fmt.Errorf("room %s: %s is not joined (or the room id is wrong): %w", r, cli.UserID, err))
-		default:
-			errs = append(errs, fmt.Errorf("room %s: checking encryption: %w", r, err))
-		}
+		errs = append(errs, checkEncryption(ctx, cli, id.RoomID(r)))
 	}
-	return errors.Join(errs...)
+	return notJoined, errors.Join(errs...)
+}
+
+// checkEncryption fails if room, which the bot behind cli has joined, is
+// end-to-end encrypted.
+func checkEncryption(ctx context.Context, cli *mautrix.Client, room id.RoomID) error {
+	var enc event.EncryptionEventContent
+	err := cli.StateEvent(ctx, room, event.StateEncryption, "", &enc)
+	switch {
+	case err == nil && enc.Algorithm != "":
+		return fmt.Errorf("room %s is end-to-end encrypted (%s); roomd only works in unencrypted rooms, and encryption cannot be turned off, so create a new room with encryption disabled", room, enc.Algorithm)
+	case err == nil, errors.Is(err, mautrix.MNotFound):
+		return nil // unencrypted
+	default:
+		return fmt.Errorf("room %s: %s checking encryption: %w", room, cli.UserID, err)
+	}
 }
 
 // Listen syncs on cli, filtered to rooms, and calls handle for every text or
 // image message and every reaction sent after startAt. Edits (m.replace) and
-// other msgtypes are dropped. It blocks until ctx is done.
-func Listen(ctx context.Context, cli *mautrix.Client, rooms []string, startAt time.Time, log *slog.Logger, handle func(Message)) error {
+// other msgtypes are dropped. It accepts an invite to one of rooms that
+// inviter sent, as soon as a sync delivers it; invites from anyone else, and
+// to other rooms, are left alone. A failed sync is retried with a growing
+// delay, from where it left off. It blocks until ctx is done.
+func Listen(ctx context.Context, cli *mautrix.Client, rooms []string, startAt time.Time, inviter string, log *slog.Logger, handle func(Message)) {
 	want := map[id.RoomID]bool{}
 	roomIDs := make([]id.RoomID, 0, len(rooms))
 	for _, r := range rooms {
@@ -331,8 +287,13 @@ func Listen(ctx context.Context, cli *mautrix.Client, rooms []string, startAt ti
 		log.Debug("reaction received", "room", evt.RoomID, "sender", evt.Sender, "event", evt.ID, "key", msg.Reaction.Key)
 		handle(msg)
 	})
-	syncer.OnSync(func(_ context.Context, resp *mautrix.RespSync, since string) bool {
+	syncer.OnSync(func(ctx context.Context, resp *mautrix.RespSync, since string) bool {
 		log.Debug("sync", "joined_rooms", len(resp.Rooms.Join), "invited_rooms", len(resp.Rooms.Invite), "initial", since == "")
+		for r, inv := range resp.Rooms.Invite {
+			if want[r] {
+				acceptInvite(ctx, cli, r, inv, inviter, log)
+			}
+		}
 		return true
 	})
 	syncer.OnEventType(event.EventEncrypted, func(_ context.Context, evt *event.Event) {
@@ -346,11 +307,45 @@ func Listen(ctx context.Context, cli *mautrix.Client, rooms []string, startAt ti
 	// the first /sync returns a backlog that startAt filters out.
 	cli.Store = mautrix.NewMemorySyncStore()
 	log.Info("matrix sync starting", "as", cli.UserID, "rooms", len(rooms))
-	err := cli.SyncWithContext(ctx)
-	if ctx.Err() != nil {
-		return nil
+	delay := retryMin
+	for {
+		began := time.Now()
+		err := cli.SyncWithContext(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(began) > retryMax {
+			delay = retryMin // it ran a good while: this failure is a fresh one
+		}
+		log.Error("matrix sync stopped; retrying", "as", cli.UserID, "in", delay, "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(2*delay, retryMax)
 	}
-	return err
+}
+
+// Delays between restarts of a failed sync loop.
+var retryMin, retryMax = 10 * time.Second, 5 * time.Minute
+
+// acceptInvite joins room if inviter sent the bot's invite to it, then warns
+// if the room is encrypted.
+func acceptInvite(ctx context.Context, cli *mautrix.Client, room id.RoomID, inv *mautrix.SyncInvitedRoom, inviter string, log *slog.Logger) {
+	l := log.With("as", cli.UserID, "room", room)
+	if from := inviterOf(inv.State.Events, cli.UserID.String()); from != inviter {
+		l.Warn("ignoring an invite: only the configured user's invites are accepted", "from", from)
+		return
+	}
+	if _, err := cli.JoinRoomByID(ctx, room); err != nil {
+		l.Error("accepting the user's invite", "err", err)
+		return
+	}
+	l.Info("accepted the user's invite")
+	if err := checkEncryption(ctx, cli, room); err != nil {
+		l.Error("joined room is unusable", "err", err)
+	}
 }
 
 // toReaction reads an m.reaction annotation.

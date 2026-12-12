@@ -39,7 +39,7 @@ func TestParseDefaultsAndSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.MaxBotTurns != 2 || c.MsgType != MsgText || c.UserDisplay != "Alex" || c.Listener != "ada" || c.HermesTimeout != DefaultHermesTimeout {
+	if c.MsgType != MsgText || c.UserDisplay != "Alex" || c.HermesTimeout != DefaultHermesTimeout {
 		t.Fatalf("defaults not applied: %+v", c)
 	}
 	if c.Bots["cleo"].AccessToken != "tu" || c.Bots["cleo"].Hermes.Key != "ku" || c.Bots["cleo"].Key != "cleo" {
@@ -65,11 +65,10 @@ func TestParseRejects(t *testing.T) {
 		{"missing secret", good, map[string]string{"T_ADA": "x", "K_ADA": "x", "T_CLEO": "x"}, "K_CLEO is not set"},
 		{"unknown field", good + "bogus: 1\n", allEnv, "bogus"},
 		{"bad msgtype", good + "msgtype: m.emote\n", allEnv, "msgtype"},
-		{"negative turns", good + "max_bot_turns: -1\n", allEnv, "max_bot_turns"},
+		{"room setting at the top level", good + "max_bot_turns: 3\nlistener: ada\n", allEnv, "listener (now rooms[].notifier), max_bot_turns (now rooms[].max_bot_turns)"},
 		{"alias instead of room id", strings.Replace(good, "!abc:example.com", "#group:example.com", 1), allEnv, "not a room id"},
 		{"display collides with user", good + "user_display: Ada\n", allEnv, "collides"},
 		{"display collides case-insensitive", strings.Replace(good, "display: Cleo", "display: ADA", 1), allEnv, "collides"},
-		{"listener not a bot", good + "listener: bram\n", allEnv, "listener"},
 		{"bad bot key", strings.Replace(good, "  cleo:\n", "  Cleo-Bot:\n", 1), allEnv, "bot key"},
 		{"router enabled without key env", good + routerOn, allEnv, "ROOMD_ROUTER_KEY is not set"},
 		{"router enabled without model", good + strings.Replace(routerOn, "  model: flash\n", "", 1), withRouterKey, "router.model"},
@@ -154,7 +153,7 @@ func TestShippedExampleConfigLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Bots) != 4 || c.HermesTimeout != 5*time.Minute || !strings.Contains(c.GroupRules, "{{name}}") {
+	if len(c.Bots) != 4 || c.HermesTimeout != 5*time.Minute || len(c.Rooms) == 0 || !strings.Contains(c.Rooms[0].Rules, "{{name}}") {
 		t.Fatalf("unexpected example config: bots=%d timeout=%v", len(c.Bots), c.HermesTimeout)
 	}
 	if c.StateDB != filepath.Join(dir, "roomd.db") {
@@ -336,10 +335,13 @@ func TestGroupWords(t *testing.T) {
 // router.log_file resolves against the config file's folder.
 func TestRouterLogFileIsRelativeToConfig(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "rules.md"), []byte("rules"), 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "rules"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	y := good + "group_rules_file: rules.md\nrouter: { enabled: true, base_url: http://x/v1, model: m, key_env: RK, log_file: calls.jsonl }\n"
+	if err := os.WriteFile(filepath.Join(dir, "rules", "rules.md"), []byte("rules"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	y := good + "router: { enabled: true, base_url: http://x/v1, model: m, key_env: RK, log_file: calls.jsonl }\n"
 	path := filepath.Join(dir, "roomd.yaml")
 	if err := os.WriteFile(path, []byte(y), 0o600); err != nil {
 		t.Fatal(err)
@@ -481,7 +483,7 @@ func TestNativePersonaFile(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	write(t, dir, "rules.md", "rules")
+	write(t, dir, "rules/rules.md", "rules")
 	write(t, dir, "roomd.yaml", good+nativeBot)
 	if _, err := Load(filepath.Join(dir, "roomd.yaml")); err == nil || !strings.Contains(err.Error(), "persona_file") {
 		t.Fatalf("missing persona file: err = %v", err)
