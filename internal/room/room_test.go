@@ -430,3 +430,39 @@ func TestFrameEndsWithInstruction(t *testing.T) {
 		t.Fatalf("frame = %q", got)
 	}
 }
+
+// Every bot's sync loop delivers each event: a user message and a command
+// delivered twice queue one item each.
+func TestHandleTakesEachEventOnce(t *testing.T) {
+	h := newHarness(t, 1, func(bot string, n int) string { return "hi" })
+	w := h.o.rooms[roomID]
+	msg, cmd := h.user("hello"), h.user("!explain")
+	for range 2 {
+		h.o.Handle(h.ctx, msg)
+		h.o.Handle(h.ctx, cmd)
+	}
+	if n := len(w.inbox); n != 2 {
+		t.Fatalf("inbox holds %d items, want 2", n)
+	}
+	if q := <-w.inbox; q.msg.EventID != msg.EventID || q.cmd != nil {
+		t.Fatalf("first item %+v, want the message", q)
+	}
+	if q := <-w.inbox; q.cmd == nil {
+		t.Fatalf("second item %+v, want the command", q)
+	}
+}
+
+func TestSeenEventsForgetsTheOldest(t *testing.T) {
+	s := newSeenEvents()
+	for i := range seenCap + 1 {
+		if !s.first(fmt.Sprint(i)) {
+			t.Fatalf("event %d reported as seen", i)
+		}
+	}
+	if s.first(fmt.Sprint(seenCap)) {
+		t.Fatal("newest event reported as new")
+	}
+	if !s.first("0") {
+		t.Fatal("oldest event still remembered past the cap")
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	_ "time/tzdata" // check_in.timezone works even where the host has no zoneinfo
@@ -97,28 +98,25 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		log.Info("pruned idle native sessions", "messages", n)
 	}
 
-	// Every bot joins the rooms of its own that the user invited it to; then
-	// it must have joined each of them, and none may be encrypted.
+	// No joined room may be encrypted. A room a bot has not joined yet is
+	// joined by its sync loop once the user invites it.
 	var roomErrs []error
+	syncing := 0
 	for _, k := range keys {
 		rooms := cfg.RoomsOf(k)
 		if len(rooms) == 0 {
 			continue
 		}
-		joined, err := matrixio.JoinInvited(ctx, senders[k].Client(), rooms, cfg.User)
-		for _, r := range joined {
-			log.Info("accepted the user's invite", "bot", k, "room", r)
+		syncing++
+		notJoined, err := matrixio.CheckRooms(ctx, senders[k].Client(), rooms)
+		for _, r := range notJoined {
+			log.Warn("bot has not joined this room: it joins once you invite it from your account (or check the room id)", "bot", k, "room", r)
 		}
-		if err != nil {
-			log.Warn("accepting invites", "bot", k, "err", err)
-		}
-		roomErrs = append(roomErrs, matrixio.CheckRooms(ctx, senders[k].Client(), rooms))
+		roomErrs = append(roomErrs, err)
 	}
 	if err := errors.Join(roomErrs...); err != nil {
 		return err
 	}
-	// One /sync loop per listener bot, for the rooms that bot listens to.
-	groups := cfg.ListenerGroups()
 	if cfg.Router.Enabled {
 		if missing := cfg.MissingBlurbs(); len(missing) > 0 {
 			log.Warn("router: these bots have no real blurb, so the router cannot tell them apart; write one line about each character in roomd.yaml",
@@ -160,35 +158,29 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		defer close(retainDone)
 		memory.RunRetainers(ctx, time.Minute, retainers...) // first pass now: catches up after a restart
 	}()
-	log.Info("roomd ready", "rooms", len(cfg.Rooms), "bots", len(keys), "sync_loops", len(groups),
+	log.Info("roomd ready", "rooms", len(cfg.Rooms), "bots", len(keys), "sync_loops", syncing,
 		"router", cfg.Router.Enabled, "router_model", cfg.Router.Model,
 		"memory", cfg.Memory.Enabled, "retainers", len(retainers), "summary_model", cfg.Memory.Retain.Summary.Model, "media_dirs", len(cfg.MediaDirs))
 
-	// Any sync loop failing stops roomd (systemd restarts it).
-	errc := make(chan error, len(groups))
-	for listener, rooms := range groups {
-		go func() {
-			err := matrixio.Listen(ctx, senders[listener].Client(), rooms, startAt, log.With("listener", listener), func(m matrixio.Message) {
-				orch.Handle(ctx, m)
+	// One sync loop per bot, over its own rooms: each event arrives once per
+	// bot in its room, and the orchestrator handles the first. A loop retries
+	// its own failures; the loops end when ctx does (a signal).
+	var loops sync.WaitGroup
+	for _, k := range keys {
+		if rooms := cfg.RoomsOf(k); len(rooms) > 0 {
+			loops.Go(func() {
+				matrixio.Listen(ctx, senders[k].Client(), rooms, startAt, cfg.User, log.With("bot", k), func(m matrixio.Message) {
+					orch.Handle(ctx, m)
+				})
 			})
-			if err != nil {
-				err = fmt.Errorf("matrix sync as %s: %w", listener, err)
-			}
-			errc <- err
-			cancel()
-		}()
-	}
-	var firstErr error
-	for range groups {
-		if err := <-errc; err != nil && firstErr == nil {
-			firstErr = err
 		}
 	}
+	loops.Wait()
 	cancel()
 	<-done
 	<-retainDone
 	mgr.Wait()
-	return firstErr
+	return nil
 }
 
 // nativeSessionTTL: a native session idle this long is deleted at startup.
@@ -266,7 +258,7 @@ func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]
 			})
 		}
 		spec := room.RoomSpec{ID: rc.ID, Roster: r, Decider: decider, Group: roster.NewGroupMatcher(cfg.GroupWords),
-			Bots: bots, Notifier: rc.Listener,
+			Bots: bots, Notifier: rc.Notifier,
 			BackgroundAfter: time.Duration(*rc.BackgroundAfter), MaxBotTurns: rc.MaxBotTurns}
 		if ci := rc.CheckInConfig; ci.Enabled {
 			spec.CheckIn = &room.CheckIn{Schedule: ci.Schedule, MaxUnanswered: ci.MaxUnanswered,
@@ -306,8 +298,8 @@ func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]
 			log.Info("room memory", "room", rc.Label(), "bank", eff.BankID, "recall", eff.Recall, "retain", eff.Retain)
 		}
 		specs = append(specs, spec)
-		log.Info("room", "room", rc.Label(), "id", rc.ID, "bots", strings.Join(rc.Bots, ","), "listener", rc.Listener,
-			"max_bot_turns", rc.MaxBotTurns, "background_after", time.Duration(*rc.BackgroundAfter), "custom_rules", rc.RulesFile != "")
+		log.Info("room", "room", rc.Label(), "id", rc.ID, "bots", strings.Join(rc.Bots, ","), "notifier", rc.Notifier,
+			"max_bot_turns", rc.MaxBotTurns, "background_after", time.Duration(*rc.BackgroundAfter), "rules_file", rc.RulesFile)
 	}
 	return specs, retainers
 }

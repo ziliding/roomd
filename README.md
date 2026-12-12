@@ -108,7 +108,7 @@ While a bot's run is going, the bot shows as typing. A bot doing real tool
 work doesn't hold up the room:
 
 - **Hand-off.** A run still going after `background_after` (default 20s)
-  continues in the background. The listener posts one notice ("Ada is
+  continues in the background. The room's notifier posts one notice ("Ada is
   working on it…"), the bot is **busy** in that room, and the room goes on.
   The hand-off meets the bot's obligation, and the chain continues with the
   other bots. Quicker replies work as before.
@@ -130,7 +130,7 @@ work doesn't hold up the room:
   obligations to the user. If the user has written since the run ended,
   nobody reacts; their message is answered instead.
 - **Failure.** If the run fails, is cancelled or exceeds `hermes_timeout`
-  (roomd then stops it), the listener posts a short notice. The request
+  (roomd then stops it), the notifier posts a short notice. The request
   stays in the bot's next delta.  A turn that ends unfinished (for example out of
   iterations) still posts the text it has.
 - **Steering.** A message that names a busy bot is steered into its running
@@ -283,7 +283,7 @@ sends them.
 
 - **`!reset`:** every bot in the room starts a fresh Hermes session
   (generation `N+1`; ids are never reused, because Hermes retires deleted
-  ids). The new sessions start after the reset point. The room's listener
+  ids). The new sessions start after the reset point. The room's notifier
   posts a short notice.
 - **`!explain [name]`:** the named bot, or the last speaker, explains in
   plain language what is going on and what it wants from the user. It is one
@@ -298,7 +298,7 @@ sends them.
   the round like any chain. If that first bot stays silent, a notice says
   so.
 - **The ⏩ button:** when the bots stop because they reached the cap, the
-  room's listener puts a ⏩ reaction on the last bot message. Click it
+  room's notifier puts a ⏩ reaction on the last bot message. Click it
   (add ⏩ yourself) to run `!continue`. Any bot message works, and an old
   button still continues from the latest message. Other reactions, and
   reactions from anyone but you, do nothing. No ⏩ appears when the bots
@@ -387,15 +387,13 @@ deploy/roomd.service        systemd user unit
 
 - **Top level:**
   - `homeserver`, `user`, `user_display`;
-  - `rooms`;
-  - `max_bot_turns` (bot-to-bot replies after the owed ones), `max_delta_lines`;
+  - `rooms` (each room's own settings: see "Per-room settings");
+  - `max_delta_lines`;
   - `group_words`: words that address every bot at once (default: everyone,
     everybody, all of you, you all, y'all, you guys; `[]` turns it off);
   - `msgtype` (`m.text` or `m.notice`);
-  - `state_db`, `group_rules_file`;
-  - `hermes_timeout` (the most a run may take), `background_after` (when a
-    run moves to the background; `0` means always wait);
-  - `listener`: the bot whose roomd device runs `/sync` and posts notices;
+  - `state_db`;
+  - `hermes_timeout` (the most a run may take);
   - `media_dirs`: absolute directories whose images bots may post by path
     (for example an image generator's output folder).
 - **`bots.<key>`:**
@@ -443,7 +441,8 @@ variable. Relative paths resolve against the config file's folder.
 
 ### Per-room settings
 
-A room is either a plain id or a mapping that overrides the top level:
+A room is either a plain id, which takes every default, or a mapping with
+its own settings. These settings exist only on rooms:
 
 ```yaml
 rooms:
@@ -451,19 +450,24 @@ rooms:
   - id: "!def:example.com"
     name: lounge                   # label for logs
     bots: [ada, cleo]              # the cast (default: all bots)
-    listener: cleo                 # must be in the cast
-    max_bot_turns: 3
-    background_after: 0s           # always wait for a bot's run here
-    rules_file: rules/lounge.md
+    notifier: cleo                 # posts roomd's notices; in the cast (default: first cast bot)
+    max_bot_turns: 3               # bot-to-bot replies after the owed ones (default 2)
+    background_after: 0s           # when a run moves to the background; 0 = always wait (default 20s)
+    rules_file: rules/lounge.md    # group rules (default: rules/rules.md)
     memory: { bank_id: roomd-lounge, retain: { idle_minutes: 10 } }
     check_in: { enabled: true, after: 90m }
 ```
 
 - **Cast:** turns, the router, `!explain`, `!reset`, `!continue`, memory
   participants and each bot's list of others cover only the room's cast.
-- **Listener:** roomd runs one `/sync` loop per distinct listener. A listener
-  only has to be joined to its own rooms. If the top-level listener isn't in
-  a room's cast, that room uses its first cast bot.
+- **Sync:** every bot runs its own `/sync` loop over the rooms whose cast it
+  is in, so each event arrives once per bot in the room; roomd handles its
+  first delivery. A loop that fails retries on its own (10 s, doubling to
+  5 min) while the other loops carry on.
+- **Notifier:** the bot that posts the room's notices: the busy and failure
+  notices, `!explain` and the ⏩ button.
+- **Rules:** `rules_file` is the system prompt; `{{name}}`, `{{user}}` and
+  `{{others}}` are filled per bot.
 - **Check-ins:** a room's `check_in` can override any of its keys; the rest
   come from the top level. A room can turn check-ins on while the top level
   leaves them off, or the other way round.
@@ -479,10 +483,15 @@ roomd refuses to start on:
 
 - unknown keys, missing env vars, rules files or persona files;
 - duplicate display names or room ids, or a room alias instead of a room id;
-- a listener outside its room's cast;
+- a notifier outside its room's cast;
+- a room setting (`listener`, `group_rules_file`, `max_bot_turns`,
+  `background_after`) at the top level, or `listener` on a room (now
+  `notifier`);
 - a token that belongs to another user (`whoami`);
-- an encrypted room, or a bot that hasn't joined one of its rooms and has no
-  invite from `user` to it (roomd accepts that invite first);
+- an encrypted room.
+
+A bot that hasn't joined one of its rooms is logged as a warning: its sync
+loop joins the room as soon as `user` invites it.
 - a `media_dirs` entry that doesn't exist on the host it runs on.
 
 `roomd -check -config <file>` runs the same config validation and exits.
@@ -518,9 +527,10 @@ Do this once, before the first message in a group room.
           "password":"<password>","device_id":"ROOMD","initial_device_display_name":"roomd"}'
    ```
    Put each `access_token` in `ROOMD_<BOT>_TOKEN`. Invite each bot to its
-   rooms from your own account (`user`): at startup roomd accepts those
-   invites for the rooms in its config. It leaves invites from anyone else,
-   and to rooms not in its config, alone.
+   rooms from your own account (`user`), before or after roomd starts: each
+   bot's sync loop accepts those invites for the rooms in its config as soon
+   as they arrive. It leaves invites from anyone else, and to rooms not in
+   its config, alone.
 4. **Unencrypted rooms.** Encryption can't be turned off later. Create the
    room with encryption off in Element Web/Desktop, or through the API (the
    result is unencrypted):
@@ -601,7 +611,7 @@ Requires Go ≥ 1.26 and builds as pure Go (no cgo, no libolm).
 cmd/roomd             wiring, config load, sync loops, signals
 cmd/routereval        replays labelled router calls against candidate models (evals/)
 internal/config       YAML → validated config; secrets from env
-internal/matrixio     per-bot senders, media download and the /sync listener
+internal/matrixio     per-bot senders, media download and per-bot /sync loops
 internal/transcript   SQLite: messages, cursors, generations, steered messages, retain cursors, native history, tasks
 internal/roster       who is who; addressee and pill detection
 internal/contextbuild delta → <msg from="Name"> elements, mention rewriting

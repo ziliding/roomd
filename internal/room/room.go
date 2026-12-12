@@ -8,7 +8,7 @@
 // then stops the chain; the worker then handles that newest user message.
 //
 // A run that is still going after the room's background_after hands off to
-// the background: the listener posts one notice, the bot is marked busy in
+// the background: the room's notifier posts one notice, the bot is marked busy in
 // that room (never picked for a turn), and the room goes on. When the run
 // ends, its result joins the worker's queue and is posted, as a reply to the
 // message that asked for it, once the floor is free (between two turns of a
@@ -61,7 +61,7 @@ import (
 )
 
 // Poster posts into a room as one bot. SendNotice posts roomd's own status
-// text, tagged so the listener never records its echo as conversation (see
+// text, tagged so roomd never records its echo as conversation (see
 // matrixio.SendNotice).
 type Poster interface {
 	Send(ctx context.Context, roomID, text string) (string, error)
@@ -152,6 +152,7 @@ type worker struct {
 	checkIn         *CheckIn      // nil: no check-ins in this room
 
 	inbox     chan queued
+	seen      *seenEvents  // event ids already handled: every bot's sync loop delivers each event
 	held      []queued     // taken from inbox while draining results; handled first (worker goroutine only)
 	userEpoch atomic.Int64 // bumped by every user message and command as it arrives
 	resets    atomic.Int64 // bumped by every /reset as it arrives
@@ -177,7 +178,7 @@ type RoomSpec struct {
 	Group *roster.GroupMatcher
 	Bots  []*Bot // this room's cast
 	// Notifier is the bot key whose Poster posts roomd's notices in this
-	// room (its listener). Default: the first bot.
+	// room (its notifier key in the config). Default: the first bot.
 	Notifier string
 	Memory   Memory // nil: no group memory in this room
 	// BackgroundAfter hands a run that is still going after this long to the
@@ -259,7 +260,7 @@ func New(o Options) *Orchestrator {
 	for _, sp := range specs {
 		w := &worker{
 			id: sp.ID, roster: sp.Roster, builder: contextbuild.New(sp.Roster), decider: sp.Decider, group: sp.Group,
-			memory: sp.Memory, bots: map[string]*Bot{}, notifier: sp.Notifier, inbox: make(chan queued, 64),
+			memory: sp.Memory, bots: map[string]*Bot{}, notifier: sp.Notifier, inbox: make(chan queued, 64), seen: newSeenEvents(),
 			backgroundAfter: sp.BackgroundAfter, maxBotTurns: sp.MaxBotTurns, checkIn: sp.CheckIn, busy: map[string]*job{}, noImages: map[string]int64{},
 		}
 		if c := w.checkIn; c != nil && c.Rand == nil {
@@ -309,12 +310,17 @@ func (o *Orchestrator) Run(ctx context.Context) {
 	o.wg.Wait()
 }
 
-// Handle records a message from the listener and, if it is the user's,
+// Handle records a message from a sync loop and, if it is the user's,
 // queues it as a trigger. Bot messages (including roomd's own echoes) are
-// recorded but never trigger turns.
+// recorded but never trigger turns. Every bot in a room syncs it, so each
+// event arrives once per bot: only its first delivery is handled. Handle is
+// safe to call from several goroutines.
 func (o *Orchestrator) Handle(ctx context.Context, m matrixio.Message) {
 	w, ok := o.rooms[m.RoomID]
 	if !ok {
+		return
+	}
+	if !w.seen.first(m.EventID) {
 		return
 	}
 	if m.Control {
@@ -656,7 +662,7 @@ func (o *Orchestrator) offerContinue(ctx context.Context, w *worker, epoch int64
 	}
 }
 
-// notice posts roomd's own status text as the room's notifier (its listener).
+// notice posts roomd's own status text as the room's notifier.
 func (o *Orchestrator) notice(ctx context.Context, w *worker, text string) {
 	roomID := w.id
 	bot, ok := w.bots[w.notifier]
@@ -1337,7 +1343,7 @@ func (o *Orchestrator) post(ctx context.Context, w *worker, botKey, text, replyT
 	return strings.Join(recorded, "\n"), len(recorded) > 0
 }
 
-// failureNotice is the listener's short notice for a background run that
+// failureNotice is the notifier's short notice for a background run that
 // ended without a reply.
 func failureNotice(name, status string) string {
 	switch status {

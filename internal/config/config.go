@@ -248,18 +248,20 @@ func (m Memory) RecallOn() bool { return m.Enabled && (m.Recall.Enabled == nil |
 func (m Memory) RetainOn() bool { return m.Enabled && (m.Retain.Enabled == nil || *m.Retain.Enabled) }
 
 // Room is one group room. In YAML it is either a plain room id string
-// (every setting from the top level) or a mapping with overrides. Every
-// override left empty takes the top-level value.
+// (every setting at its default) or a mapping. The room settings live only
+// here; check_in and memory also have a top-level block whose values a room
+// overrides.
 type Room struct {
 	ID          string   `yaml:"id"`
 	Name        string   `yaml:"name"`     // a label for logs; optional
 	Bots        []string `yaml:"bots"`     // the cast: bot keys taking part (default: all bots)
-	Listener    string   `yaml:"listener"` // whose roomd device runs /sync for this room and posts its notices
+	Notifier    string   `yaml:"notifier"` // the bot that posts roomd's notices here (default: the first cast bot)
 	MaxBotTurns int      `yaml:"max_bot_turns"`
-	// BackgroundAfter overrides the top-level background_after for this room
-	// (nil: inherit; 0: never hand a run off to the background).
+	// BackgroundAfter: a run still going after this long continues in the
+	// background and the room moves on (nil: DefaultBackgroundAfter; 0:
+	// never hand a run off to the background).
 	BackgroundAfter *Duration  `yaml:"background_after"`
-	RulesFile       string     `yaml:"rules_file"` // this room's group rules (default: group_rules_file)
+	RulesFile       string     `yaml:"rules_file"` // this room's group rules (default: DefaultRulesFile)
 	Memory          RoomMemory `yaml:"memory"`
 	CheckIn         CheckIn    `yaml:"check_in"` // overrides the top-level check_in
 
@@ -285,6 +287,11 @@ type RoomMemory struct {
 func (r *Room) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind == yaml.ScalarNode {
 		return n.Decode(&r.ID)
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == "listener" {
+			return fmt.Errorf("room at line %d: listener is now called notifier", n.Content[i].Line)
+		}
 	}
 	type plain Room // no UnmarshalYAML: avoids recursion
 	// Node.Decode does not inherit KnownFields, so re-decode strictly: a
@@ -365,35 +372,19 @@ func (c *Config) RoomsOf(bot string) []string {
 	return ids
 }
 
-// ListenerGroups maps each listener bot to the ids of the rooms it syncs,
-// in config order. roomd runs one /sync loop per key.
-func (c *Config) ListenerGroups() map[string][]string {
-	g := map[string][]string{}
-	for _, r := range c.Rooms {
-		g[r.Listener] = append(g[r.Listener], r.ID)
-	}
-	return g
-}
-
 // Config is the whole roomd configuration.
 type Config struct {
 	Homeserver    string  `yaml:"homeserver"`
 	User          string  `yaml:"user"`
 	UserDisplay   string  `yaml:"user_display"`
 	Rooms         []*Room `yaml:"rooms"`
-	MaxBotTurns   int     `yaml:"max_bot_turns"`
 	MaxDeltaLines int     `yaml:"max_delta_lines"`
 	// GroupWords address every bot at once ("你们", "everyone"); each then
 	// owes the user a reply. Absent: roster.DefaultGroupWords; []: none.
-	GroupWords     []string      `yaml:"group_words"`
-	MsgType        MsgType       `yaml:"msgtype"`
-	StateDB        string        `yaml:"state_db"`
-	GroupRulesFile string        `yaml:"group_rules_file"`
-	HermesTimeout  time.Duration `yaml:"hermes_timeout"`
-	// BackgroundAfter: a run still going after this long continues in the
-	// background and the room moves on (nil: the default; 0: never).
-	BackgroundAfter *Duration `yaml:"background_after"`
-	Listener        string    `yaml:"listener"` // bot key whose roomd device runs /sync
+	GroupWords    []string      `yaml:"group_words"`
+	MsgType       MsgType       `yaml:"msgtype"`
+	StateDB       string        `yaml:"state_db"`
+	HermesTimeout time.Duration `yaml:"hermes_timeout"`
 	// MediaDirs are the directories roomd may read image files from when a
 	// bot's reply names one (absolute paths; empty: never read files).
 	MediaDirs []string        `yaml:"media_dirs"`
@@ -404,8 +395,18 @@ type Config struct {
 	Workers map[string]*Worker `yaml:"workers"`
 	Tasks   Tasks              `yaml:"tasks"`
 	CheckIn CheckIn            `yaml:"check_in"`
+}
 
-	GroupRules string `yaml:"-"` // contents of GroupRulesFile
+// DefaultRulesFile is a room's rules_file when it names none, relative to
+// the config's directory.
+const DefaultRulesFile = "rules/rules.md"
+
+// movedToRooms names the top-level keys that are now room settings.
+var movedToRooms = map[string]string{
+	"listener":         "notifier",
+	"group_rules_file": "rules_file",
+	"max_bot_turns":    "max_bot_turns",
+	"background_after": "background_after",
 }
 
 // Defaults applied when a field is left zero.
@@ -450,7 +451,8 @@ var (
 )
 
 // Load reads, defaults, resolves env secrets and validates the config at path.
-// Relative state_db / group_rules_file paths resolve against the config's directory.
+// Relative paths (state_db, rules and persona files) resolve against the
+// config's directory.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -466,17 +468,6 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Router.LogFile != "" && !filepath.IsAbs(cfg.Router.LogFile) {
 		cfg.Router.LogFile = filepath.Join(dir, cfg.Router.LogFile)
-	}
-	if !filepath.IsAbs(cfg.GroupRulesFile) {
-		cfg.GroupRulesFile = filepath.Join(dir, cfg.GroupRulesFile)
-	}
-	rules, err := os.ReadFile(cfg.GroupRulesFile)
-	if err != nil {
-		return nil, fmt.Errorf("group_rules_file: %w", err)
-	}
-	cfg.GroupRules = strings.TrimSpace(string(rules))
-	if cfg.GroupRules == "" {
-		return nil, fmt.Errorf("group_rules_file %s is empty", cfg.GroupRulesFile)
 	}
 	var errs []error
 	for _, key := range cfg.BotKeys() {
@@ -511,10 +502,6 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	for _, r := range cfg.Rooms {
-		if r.RulesFile == "" {
-			r.Rules = cfg.GroupRules
-			continue
-		}
 		if !filepath.IsAbs(r.RulesFile) {
 			r.RulesFile = filepath.Join(dir, r.RulesFile)
 		}
@@ -582,6 +569,19 @@ func (n *Native) validate(where string, workers map[string]*Worker, lookupEnv fu
 
 // Parse decodes and validates YAML. lookupEnv resolves secret env vars.
 func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
+	var top map[string]any
+	if err := yaml.Unmarshal(raw, &top); err == nil {
+		var moved []string
+		for k, to := range movedToRooms {
+			if _, ok := top[k]; ok {
+				moved = append(moved, fmt.Sprintf("%s (now rooms[].%s)", k, to))
+			}
+		}
+		if len(moved) > 0 {
+			sort.Strings(moved)
+			return nil, fmt.Errorf("these top-level keys are room settings now; set them in each room: %s", strings.Join(moved, ", "))
+		}
+	}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	var cfg Config
@@ -596,9 +596,6 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 }
 
 func (c *Config) applyDefaults() {
-	if c.MaxBotTurns == 0 {
-		c.MaxBotTurns = DefaultMaxBotTurns
-	}
 	if c.MaxDeltaLines == 0 {
 		c.MaxDeltaLines = DefaultMaxDeltaLines
 	}
@@ -611,21 +608,11 @@ func (c *Config) applyDefaults() {
 	if c.StateDB == "" {
 		c.StateDB = "roomd.db"
 	}
-	if c.GroupRulesFile == "" {
-		c.GroupRulesFile = "rules.md"
-	}
 	if c.HermesTimeout == 0 {
 		c.HermesTimeout = DefaultHermesTimeout
 	}
-	if c.BackgroundAfter == nil {
-		d := Duration(DefaultBackgroundAfter)
-		c.BackgroundAfter = &d
-	}
 	if c.UserDisplay == "" {
 		c.UserDisplay = "Alex"
-	}
-	if c.Listener == "" {
-		c.Listener = c.BotKeys().first()
 	}
 	for _, b := range c.Bots {
 		if b == nil {
@@ -679,18 +666,17 @@ func (c *Config) applyDefaults() {
 			sort.Strings(r.Bots) // stable order, like the top-level bots
 		}
 		if r.MaxBotTurns == 0 {
-			r.MaxBotTurns = c.MaxBotTurns
+			r.MaxBotTurns = DefaultMaxBotTurns
 		}
 		if r.BackgroundAfter == nil {
-			r.BackgroundAfter = c.BackgroundAfter
+			d := Duration(DefaultBackgroundAfter)
+			r.BackgroundAfter = &d
 		}
-		if r.Listener == "" {
-			r.Listener = keyList(r.Bots).first()
-			for _, b := range r.Bots {
-				if b == c.Listener {
-					r.Listener = c.Listener // the top-level listener when it is in the cast
-				}
-			}
+		if r.Notifier == "" {
+			r.Notifier = keyList(r.Bots).first()
+		}
+		if r.RulesFile == "" {
+			r.RulesFile = DefaultRulesFile
 		}
 	}
 	ci := &c.CheckIn
@@ -816,17 +802,11 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 		}
 		seenRoom[r] = true
 	}
-	if c.MaxBotTurns < 1 {
-		fail("max_bot_turns must be >= 1")
-	}
 	if c.MaxDeltaLines < 1 {
 		fail("max_delta_lines must be >= 1")
 	}
 	if c.MsgType != MsgText && c.MsgType != MsgNotice {
 		fail("msgtype must be %q or %q", MsgText, MsgNotice)
-	}
-	if c.BackgroundAfter != nil {
-		checkBackgroundAfter("background_after", time.Duration(*c.BackgroundAfter), c.HermesTimeout, fail)
 	}
 	for _, d := range c.MediaDirs {
 		if !filepath.IsAbs(d) {
@@ -838,9 +818,6 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 	}
 	if len(c.Bots) == 0 {
 		fail("bots must define at least one bot")
-	}
-	if _, ok := c.Bots[c.Listener]; !ok && len(c.Bots) > 0 {
-		fail("listener %q is not a bot key", c.Listener)
 	}
 
 	names := map[string]string{strings.ToLower(c.UserDisplay): "user_display"}
@@ -926,15 +903,15 @@ func (c *Config) validateRooms(fail func(string, ...any)) {
 			}
 			inCast[b] = true
 		}
-		if _, ok := c.Bots[r.Listener]; !ok {
-			fail("%s: listener %q is not a bot key", where, r.Listener)
-		} else if !inCast[r.Listener] {
-			fail("%s: listener %q is not in the room's bots %v (it must be in the room to sync it)", where, r.Listener, r.Bots)
+		if _, ok := c.Bots[r.Notifier]; !ok {
+			fail("%s: notifier %q is not a bot key", where, r.Notifier)
+		} else if !inCast[r.Notifier] {
+			fail("%s: notifier %q is not in the room's bots %v (it must be in the room to post there)", where, r.Notifier, r.Bots)
 		}
 		if r.MaxBotTurns < 1 {
 			fail("%s: max_bot_turns must be >= 1", where)
 		}
-		if r.BackgroundAfter != nil && r.BackgroundAfter != c.BackgroundAfter {
+		if r.BackgroundAfter != nil {
 			checkBackgroundAfter(where+": background_after", time.Duration(*r.BackgroundAfter), c.HermesTimeout, fail)
 		}
 		if r.Memory.BankID != "" && !bankIDRe.MatchString(r.Memory.BankID) {

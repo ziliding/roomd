@@ -43,7 +43,7 @@ bots:
 rooms:
   - id: "!a:z"
     bots: [ada, cleo]
-    listener: cleo
+    notifier: cleo
     max_bot_turns: 3
     memory: { bank_id: roomd-a }
   - id: "!b:z"
@@ -55,7 +55,7 @@ memory:
   retain: { mode: transcript, min_messages: 2 }
 `
 
-// Each room gets its own cast, rules, listener-notifier and bank: recall in
+// Each room gets its own cast, rules, notifier and bank: recall in
 // room A only queries roomd-a, and room B's conversation is written to roomd-b.
 func TestBuildRoomsPerRoomCastAndBank(t *testing.T) {
 	var mu sync.Mutex

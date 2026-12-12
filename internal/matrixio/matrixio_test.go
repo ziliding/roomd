@@ -4,32 +4,35 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"maunium.net/go/mautrix/event"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ziliding/hermes-roomd/internal/media"
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
 )
 
 func TestCheckRooms(t *testing.T) {
 	const room = "!K2xh2cckIpNY0GU1mLjjGKFzK9MS1veWcGbeKysPcoU"
 	tests := []struct {
-		name    string
-		joined  string // the joined_rooms list
-		status  int
-		body    string
-		wantErr string // "" = ok
+		name          string
+		joined        string // the joined_rooms list
+		status        int
+		body          string
+		wantErr       string // "" = ok
+		wantNotJoined bool
 	}{
-		{"unencrypted (no state event)", `["` + room + `"]`, 404, `{"errcode":"M_NOT_FOUND","error":"not found"}`, ""},
-		{"encrypted", `["` + room + `"]`, 200, `{"algorithm":"m.megolm.v1.aes-sha2"}`, "end-to-end encrypted"},
-		{"listener not joined", `["` + room + `"]`, 403, `{"errcode":"M_FORBIDDEN","error":"not in room"}`, "not joined"},
+		{"unencrypted (no state event)", `["` + room + `"]`, 404, `{"errcode":"M_NOT_FOUND","error":"not found"}`, "", false},
+		{"encrypted", `["` + room + `"]`, 200, `{"algorithm":"m.megolm.v1.aes-sha2"}`, "end-to-end encrypted", false},
+		{"state read refused", `["` + room + `"]`, 403, `{"errcode":"M_FORBIDDEN","error":"not in room"}`, "checking encryption", false},
 		// An invited bot: the server answers the state read with 404, which
 		// alone would pass for an unencrypted room.
-		{"invited only", `["!other"]`, 404, `{"errcode":"M_NOT_FOUND","error":"not found"}`, "has not joined it"},
+		{"invited only", `["!other"]`, 404, `{"errcode":"M_NOT_FOUND","error":"not found"}`, "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -49,8 +52,11 @@ func TestCheckRooms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = CheckRooms(context.Background(), cli, []string{room})
-			if tt.joined != `["!other"]` && !strings.Contains(path, "/state/m.room.encryption") {
+			notJoined, err := CheckRooms(context.Background(), cli, []string{room})
+			if got := len(notJoined) == 1 && notJoined[0] == room; got != tt.wantNotJoined {
+				t.Errorf("not joined %v, want the room listed: %v", notJoined, tt.wantNotJoined)
+			}
+			if !tt.wantNotJoined && !strings.Contains(path, "/state/m.room.encryption") {
 				t.Errorf("unexpected request path %q", path)
 			}
 			if tt.wantErr == "" {
@@ -296,27 +302,38 @@ func TestToReaction(t *testing.T) {
 	}
 }
 
-// JoinInvited accepts only the configured user's invites, only to the rooms
-// asked about, and leaves joined rooms alone.
-func TestJoinInvited(t *testing.T) {
+// Listen accepts only the configured user's invites, only to its rooms, as
+// soon as a sync delivers them.
+func TestListenAcceptsTheUsersInvites(t *testing.T) {
 	invite := func(from string) string {
 		return `{"invite_state":{"events":[{"type":"m.room.member","state_key":"@ada:z","sender":"` + from +
 			`","content":{"membership":"invite"}}]}}`
 	}
+	var mu sync.Mutex
 	var joins []string
-	var filter string
+	syncs := 0
+	joined := make(chan struct{}, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/joined_rooms"):
-			io.WriteString(w, `{"joined_rooms":["!joined"]}`)
+		case strings.HasSuffix(r.URL.Path, "/filter"):
+			io.WriteString(w, `{"filter_id":"f1"}`)
 		case strings.HasSuffix(r.URL.Path, "/sync"):
-			filter = r.URL.Query().Get("filter")
-			io.WriteString(w, `{"next_batch":"s1","rooms":{"invite":{"!mine":`+invite("@alex:z")+`,"!theirs":`+invite("@mallory:z")+`}}}`)
+			syncs++
+			if syncs == 1 {
+				io.WriteString(w, `{"next_batch":"s1","rooms":{"invite":{"!mine":`+invite("@alex:z")+
+					`,"!theirs":`+invite("@mallory:z")+`,"!other":`+invite("@alex:z")+`}}}`)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+			io.WriteString(w, `{"next_batch":"s2"}`)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/join"):
 			joins = append(joins, r.URL.Path)
-			io.WriteString(w, `{"room_id":"x"}`)
-		default:
+			io.WriteString(w, `{"room_id":"!mine"}`)
+			joined <- struct{}{}
+		default: // the encryption read after joining: unencrypted
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"errcode":"M_NOT_FOUND"}`)
 		}
@@ -326,19 +343,31 @@ func TestJoinInvited(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := JoinInvited(context.Background(), cli, []string{"!joined", "!mine", "!theirs", "!none"}, "@alex:z")
-	if err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		Listen(ctx, cli, []string{"!mine", "!theirs"}, time.Now(), "@alex:z", slog.New(slog.NewTextHandler(io.Discard, nil)), func(Message) {})
+		close(done)
+	}()
+	select {
+	case <-joined:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no join request")
 	}
-	if strings.Join(got, ",") != "!mine" || len(joins) != 1 || !strings.Contains(joins[0], "!mine") {
-		t.Fatalf("joined %v, join requests %v; want only !mine", got, joins)
+	for { // let a few more syncs pass, so any other join would have been sent
+		mu.Lock()
+		n := syncs
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(time.Millisecond)
 	}
-	if strings.Contains(filter, "!joined") || !strings.Contains(filter, "!mine") {
-		t.Fatalf("sync filter %s: want only the rooms not joined yet", filter)
-	}
-
-	joins = nil
-	if got, _ := JoinInvited(context.Background(), cli, []string{"!joined"}, "@alex:z"); len(got) != 0 || len(joins) != 0 {
-		t.Fatalf("all joined: joined %v, requests %v", got, joins)
+	cancel()
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
+	if len(joins) != 1 || !strings.Contains(joins[0], "!mine") {
+		t.Fatalf("join requests %v; want only !mine", joins)
 	}
 }
