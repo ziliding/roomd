@@ -22,6 +22,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/matrixio"
 	"github.com/ziliding/hermes-roomd/internal/media"
 	"github.com/ziliding/hermes-roomd/internal/memory"
+	"github.com/ziliding/hermes-roomd/internal/native"
 	"github.com/ziliding/hermes-roomd/internal/room"
 	"github.com/ziliding/hermes-roomd/internal/roster"
 	"github.com/ziliding/hermes-roomd/internal/router"
@@ -76,7 +77,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	defer store.Close()
 
 	keys := cfg.BotKeys()
-	hermesFor := map[string]*hermes.Client{}
+	runnerFor := map[string]room.Runner{}
 	senders := map[string]*matrixio.Sender{}
 	for _, k := range keys {
 		b := cfg.Bots[k]
@@ -85,7 +86,12 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 			return fmt.Errorf("bot %s: %w", k, err)
 		}
 		senders[k] = s
-		hermesFor[k] = hermes.New(b.Hermes.BaseURL, b.Hermes.Key, b.Hermes.Model)
+		runnerFor[k] = newRunner(b, store, log)
+	}
+	if n, err := store.PruneNative(ctx, time.Now().Add(-nativeSessionTTL)); err != nil {
+		log.Warn("pruning idle native sessions", "err", err)
+	} else if n > 0 {
+		log.Info("pruned idle native sessions", "messages", n)
 	}
 
 	// One /sync loop per listener bot, for the rooms that bot listens to.
@@ -105,7 +111,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	posters := map[string]room.Poster{}
 	runners := map[string]room.Runner{}
 	for _, k := range keys {
-		posters[k], runners[k] = senders[k], hermesFor[k]
+		posters[k], runners[k] = senders[k], runnerFor[k]
 	}
 	var routerLog io.Writer
 	if cfg.Router.Enabled && cfg.Router.LogFile != "" {
@@ -165,6 +171,23 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 // config: one roster per room (the user plus that room's bots), the room's
 // rules rendered per bot, a decider over that cast with the room's
 // max_bot_turns, and recall/retain against the room's own bank.
+// nativeSessionTTL: a native session idle this long is deleted at startup.
+const nativeSessionTTL = 30 * 24 * time.Hour
+
+// newRunner returns the backend that writes a bot's replies.
+func newRunner(b *config.Bot, store *transcript.Store, log *slog.Logger) room.Runner {
+	if b.Backend != config.BackendNative {
+		return hermes.New(b.Hermes.BaseURL, b.Hermes.Key, b.Hermes.Model)
+	}
+	n := b.Native
+	c := native.NewClient(n.BaseURL, n.Key, n.Model)
+	c.Temperature, c.MaxTokens = n.Temperature, n.MaxTokens
+	return native.New(native.Options{
+		Client: c, History: store, Persona: n.Persona, Vision: n.Vision,
+		MaxMessages: n.History.MaxMessages, DropTo: n.History.DropTo, Log: log.With("bot", b.Key),
+	})
+}
+
 func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]room.Poster, runners map[string]room.Runner,
 	routerLog io.Writer, seed uint64, log *slog.Logger) ([]room.RoomSpec, []*memory.Retainer) {
 	blurbs := map[string]string{}

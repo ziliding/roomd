@@ -356,3 +356,96 @@ func TestRouterLogFileIsRelativeToConfig(t *testing.T) {
 		t.Fatalf("log_file %q", c.Router.LogFile)
 	}
 }
+
+const nativeBot = `  eve:
+    display: Eve
+    mxid: "@eve:example.com"
+    access_token_env: T_EVE
+    backend: native
+    native:
+      base_url: https://api.example.com/v1
+      model: flash
+      key_env: K_EVE
+      persona_file: personas/eve.md
+`
+
+var withEve = func() map[string]string {
+	m := map[string]string{"T_EVE": "te", "K_EVE": "ke"}
+	for k, v := range allEnv {
+		m[k] = v
+	}
+	return m
+}()
+
+func TestNativeBackend(t *testing.T) {
+	c, err := Parse([]byte(good+nativeBot), env(withEve))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Bots["ada"].Backend != BackendHermes {
+		t.Fatalf("ada backend %q, want the hermes default", c.Bots["ada"].Backend)
+	}
+	v := c.Bots["eve"]
+	if v.Backend != BackendNative || v.Native.Key != "ke" || v.Native.Temperature != nil || v.Native.MaxTokens != 0 ||
+		v.Native.History != (NativeHistory{MaxMessages: DefaultNativeMaxMessages, DropTo: DefaultNativeDropTo}) {
+		t.Fatalf("eve %+v native %+v", v, v.Native)
+	}
+}
+
+func TestNativeBackendRejects(t *testing.T) {
+	tests := []struct{ name, yaml, wantErr string }{
+		{"unknown backend", strings.Replace(nativeBot, "backend: native", "backend: pi", 1), `backend "pi" must be hermes or native`},
+		{"native without block", strings.SplitAfter(nativeBot, "backend: native\n")[0], "bots.eve.native is required"},
+		{"native with hermes block", nativeBot + "    hermes: { base_url: http://x, key_env: K_EVE }\n", "not a hermes block"},
+		{"hermes with native block", strings.Replace(nativeBot, "    backend: native\n", "    hermes: { base_url: http://x, key_env: K_EVE }\n", 1), "needs backend: native"},
+		{"no model", strings.Replace(nativeBot, "      model: flash\n", "", 1), "native.model is required"},
+		{"bad url", strings.Replace(nativeBot, "https://api.example.com/v1", "api.example.com", 1), "native.base_url"},
+		{"no persona", strings.Replace(nativeBot, "      persona_file: personas/eve.md\n", "", 1), "persona_file is required"},
+		{"missing key", strings.Replace(nativeBot, "K_EVE", "K_NOPE", 1), "K_NOPE is not set"},
+		{"drop_to too big", nativeBot + "      history: { max_messages: 20, drop_to: 20 }\n", "drop_to < max_messages"},
+		{"temperature", nativeBot + "      temperature: 3\n", "temperature"},
+		{"unknown field", nativeBot + "      max_tool_rounds: 4\n", "max_tool_rounds"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(good+tt.yaml), env(withEve))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// Load reads the persona file, relative to the config's folder.
+func TestNativePersonaFile(t *testing.T) {
+	for k, v := range withEve {
+		t.Setenv(k, v)
+	}
+	write := func(t *testing.T, dir, name, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	write(t, dir, "rules.md", "rules")
+	write(t, dir, "roomd.yaml", good+nativeBot)
+	if _, err := Load(filepath.Join(dir, "roomd.yaml")); err == nil || !strings.Contains(err.Error(), "persona_file") {
+		t.Fatalf("missing persona file: err = %v", err)
+	}
+	write(t, dir, "personas/eve.md", "  \n")
+	if _, err := Load(filepath.Join(dir, "roomd.yaml")); err == nil || !strings.Contains(err.Error(), "is empty") {
+		t.Fatalf("empty persona file: err = %v", err)
+	}
+	write(t, dir, "personas/eve.md", "You are Eve.\n")
+	c, err := Load(filepath.Join(dir, "roomd.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := c.Bots["eve"].Native; n.Persona != "You are Eve." || n.PersonaFile != filepath.Join(dir, "personas/eve.md") {
+		t.Fatalf("persona %q from %s", n.Persona, n.PersonaFile)
+	}
+}

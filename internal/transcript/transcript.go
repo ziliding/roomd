@@ -1,5 +1,6 @@
 // Package transcript persists each room's message log, every bot's "seen up
-// to" cursor and every bot's Hermes session generation in SQLite.
+// to" cursor, every bot's Hermes session generation and the session
+// history of native bots in SQLite.
 //
 // Cursor semantics: a bot's cursor is the highest transcript seq that has been
 // delivered to its Hermes session (the upper bound of the delta it was sent),
@@ -74,6 +75,14 @@ CREATE TABLE IF NOT EXISTS generations (
 	bot     TEXT NOT NULL,
 	gen     INTEGER NOT NULL,
 	PRIMARY KEY (room_id, bot)
+);
+CREATE TABLE IF NOT EXISTS native_messages (
+	session_id TEXT NOT NULL,
+	seq        INTEGER NOT NULL,
+	role       TEXT NOT NULL,
+	body       TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (session_id, seq)
 );
 `
 
