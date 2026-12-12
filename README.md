@@ -390,8 +390,11 @@ task                  a delegated task: its own root span, linked to the delegat
 - **Spans hold conversations.** Inputs and outputs are the full text the
   bots and workers saw and wrote; images appear as one-line notes.
 - **A task outlives its turn,** so it is a root span with a link, not a
-  child. After a restart, a task that is still running gets a new `task`
-  span with `roomd.resumed` set and no link.
+  child. Phoenix drops span links, so the task span also carries the
+  delegate tool span's ids as `roomd.delegate.trace_id` and
+  `roomd.delegate.span_id`; filter Phoenix on the trace id to find the turn
+  that started a task. After a restart, a task that is still running gets a
+  new `task` span with `roomd.resumed` set and neither.
 - **Unfinished spans:** when roomd stops, a turn whose run is in flight
   ends with an error status, and a running task's span ends with
   `roomd.task_status` = `running`. A Hermes run that roomd never polls to

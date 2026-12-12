@@ -556,6 +556,11 @@ As implemented:
 - A task still running after a restart gets a new `task` span marked
   `roomd.resumed`, without a link: the tool span it came from is not
   stored.
+- Phoenix drops OTLP span links (its Span type has no links), so the
+  `task` span also records the delegate tool span's ids as
+  `roomd.delegate.trace_id` and `roomd.delegate.span_id`. In Phoenix the
+  task is found from the turn by `roomd.task_id`, and the turn from the
+  task by that trace id.
 
 ## Migration of Eve's DM
 

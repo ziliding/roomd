@@ -18,10 +18,11 @@
 //     and notices that never reached their bot are announced again.
 //   - A bot sees and cancels only its own tasks.
 //   - Each task is a root task span, linked to the span on Delegate's
-//     context (the delegate tool call), with the worker's hermes.run as its
-//     child and a worker.poll event per run status seen. It ends with the
-//     task. A task followed again after a restart gets a new span marked
-//     roomd.resumed.
+//     context (the delegate tool call) and carrying that span's ids as
+//     roomd.delegate.trace_id and roomd.delegate.span_id. The worker's
+//     hermes.run is its child, with a worker.poll event per run status
+//     seen. It ends with the task. A task followed again after a restart
+//     gets a new span marked roomd.resumed.
 package tasks
 
 import (

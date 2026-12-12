@@ -32,6 +32,11 @@ func TestTaskSpanIsLinkedToTheToolCall(t *testing.T) {
 	if links := span.Links(); len(links) != 1 || links[0].SpanContext.SpanID() != tool.SpanContext().SpanID() {
 		t.Fatalf("links %+v, want one to the tool span", links)
 	}
+	// The same ids as attributes, for collectors that drop links (Phoenix).
+	if tracingtest.Attr(span, "roomd.delegate.trace_id") != tool.SpanContext().TraceID().String() ||
+		tracingtest.Attr(span, "roomd.delegate.span_id") != tool.SpanContext().SpanID().String() {
+		t.Fatalf("delegate ids %v", span.Attributes())
+	}
 	if tracingtest.Attr(span, "roomd.task_id") != task.ID || tracingtest.Attr(span, "roomd.worker") != "general" ||
 		tracingtest.Attr(span, tracing.SessionID) != task.WorkerSID || tracingtest.Attr(span, "roomd.task_status") != transcript.TaskCompleted ||
 		tracingtest.Attr(span, tracing.OutputValue) != "Restarted it." || tracingtest.Attr(span, "roomd.run_id") != task.RunID {

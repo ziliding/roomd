@@ -11,10 +11,11 @@ import (
 )
 
 // startSpan opens task t's span: a root span, linked to the span on ctx
-// (the delegate tool call) when there is one. A task followed again after a
-// restart gets a new span marked roomd.resumed and no link. The worker's
-// run is started under the returned context, so its span is the task's
-// child.
+// (the delegate tool call) when there is one. That span's ids are also
+// recorded as roomd.delegate.trace_id and roomd.delegate.span_id, because
+// Phoenix drops span links. A task followed again after a restart gets a
+// new span marked roomd.resumed, with neither. The worker's run is started
+// under the returned context, so its span is the task's child.
 func (m *Manager) startSpan(ctx context.Context, t transcript.Task, input string, resumed bool) context.Context {
 	opts := []trace.SpanStartOption{trace.WithNewRoot(), trace.WithAttributes(
 		tracing.Kind(tracing.KindAgent),
@@ -24,7 +25,9 @@ func (m *Manager) startSpan(ctx context.Context, t transcript.Task, input string
 		attribute.String(tracing.InputValue, input), attribute.Bool("roomd.resumed", resumed),
 	)}
 	if l := trace.LinkFromContext(ctx); l.SpanContext.IsValid() && !resumed {
-		opts = append(opts, trace.WithLinks(l))
+		opts = append(opts, trace.WithLinks(l), trace.WithAttributes(
+			attribute.String("roomd.delegate.trace_id", l.SpanContext.TraceID().String()),
+			attribute.String("roomd.delegate.span_id", l.SpanContext.SpanID().String())))
 	}
 	spanCtx, span := tracing.Tracer().Start(context.WithoutCancel(ctx), "task", opts...)
 	if t.RunID != "" {
