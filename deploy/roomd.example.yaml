@@ -160,3 +160,13 @@ check_in:
   quiet_hours: "23:00-07:00"         # no check-in starts in this daily span; one due inside it waits for its end. "" = none
   timezone: America/New_York         # IANA zone for quiet_hours (default: the host's local time; UTC in Docker)
   max_unanswered: 2                  # stop after this many check-ins in a row with no user message; 0 = no limit
+
+# Tracing (optional): OpenTelemetry spans over OTLP/HTTP, with OpenInference
+# attribute names, so Phoenix shows every turn's prompt, reply, model calls,
+# tool calls, token counts and delegated tasks. The spans carry the
+# conversations' text. roomd posts to <endpoint>/v1/traces.
+tracing:
+  enabled: false
+  endpoint: http://127.0.0.1:6006      # the collector's base URL (Phoenix's HTTP port)
+  project: roomd                       # Phoenix project the spans land in (default roomd)
+  # api_key_env: ROOMD_PHOENIX_KEY     # optional: sent as "Authorization: Bearer <key>"

@@ -17,6 +17,11 @@
 //   - On Start, tasks still running from before a restart are polled again,
 //     and notices that never reached their bot are announced again.
 //   - A bot sees and cancels only its own tasks.
+//   - Each task is a root task span, linked to the span on Delegate's
+//     context (the delegate tool call), with the worker's hermes.run as its
+//     child and a worker.poll event per run status seen. It ends with the
+//     task. A task followed again after a restart gets a new span marked
+//     roomd.resumed.
 package tasks
 
 import (
@@ -27,6 +32,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ziliding/hermes-roomd/internal/contextbuild"
 	"github.com/ziliding/hermes-roomd/internal/hermes"
@@ -106,6 +113,7 @@ type Manager struct {
 	mu      sync.Mutex
 	base    context.Context // set by Start; task polling lives as long as it
 	follows map[string]context.CancelFunc
+	spans   map[string]trace.Span // open task spans, by task id
 	wg      sync.WaitGroup
 }
 
@@ -114,7 +122,7 @@ func New(o Options) *Manager {
 	if o.Log == nil {
 		o.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Manager{o: o, follows: map[string]context.CancelFunc{}, onEnd: func(transcript.Task) {}}
+	return &Manager{o: o, follows: map[string]context.CancelFunc{}, spans: map[string]trace.Span{}, onEnd: func(transcript.Task) {}}
 }
 
 // OnEnd sets the function told about every task that ended with a notice
@@ -141,6 +149,7 @@ func (m *Manager) Start(ctx context.Context) error {
 			m.end(ctx, t, transcript.TaskLost, "the task never started: roomd stopped while starting it")
 		default:
 			m.o.Log.Info("task: following again after a restart", "task", t.ID, "worker", t.Worker, "run", t.RunID)
+			m.startSpan(ctx, t, t.Task, true)
 			m.follow(t, w)
 		}
 	}
@@ -231,7 +240,7 @@ func (m *Manager) Delegate(ctx context.Context, meta RunMeta, req DelegateReques
 		return transcript.Task{}, err
 	}
 	input := text + "\n\n" + requestedBy(meta)
-	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	startCtx, cancel := context.WithTimeout(m.startSpan(ctx, t, input, false), time.Minute)
 	defer cancel()
 	runID, err := w.Runner.Start(startCtx, t.WorkerSID, w.Instructions, input)
 	if err != nil {
@@ -239,6 +248,7 @@ func (m *Manager) Delegate(ctx context.Context, meta RunMeta, req DelegateReques
 		if _, e := m.o.Store.EndTask(ctx, t.ID, transcript.TaskFailed, "could not start: "+err.Error(), true); e != nil {
 			m.o.Log.Error("task: recording a failed start", "task", t.ID, "err", e)
 		}
+		m.endSpan(t.ID, transcript.TaskFailed, "could not start: "+err.Error())
 		m.o.Log.Warn("task: worker run did not start", "task", t.ID, "worker", worker, "err", err)
 		return transcript.Task{}, refuse("the worker could not start the task: %v", err)
 	}
@@ -246,6 +256,7 @@ func (m *Manager) Delegate(ctx context.Context, meta RunMeta, req DelegateReques
 		m.o.Log.Error("task: recording its run", "task", t.ID, "err", err)
 	}
 	t.RunID = runID
+	m.setSpanRun(t.ID, runID)
 	m.o.Log.Info("task: delegated", "task", t.ID, "room", t.RoomID, "bot", t.Bot, "worker", worker, "run", runID,
 		"session", t.WorkerSID, "follow_up_of", t.FollowUpOf)
 	m.follow(t, w)
@@ -315,6 +326,7 @@ func (m *Manager) Cancel(ctx context.Context, bot, id string) error {
 	if !ended {
 		return refuse("task %s has already ended (%s)", t.ID, t.Status)
 	}
+	m.endSpan(t.ID, transcript.TaskCancelled, "cancelled by "+bot) // before stopping the poll, which would end it as running
 	m.mu.Lock()
 	if stop := m.follows[t.ID]; stop != nil {
 		stop()
@@ -333,7 +345,8 @@ func (m *Manager) Cancel(ctx context.Context, bot, id string) error {
 
 // follow polls a task's run in its own goroutine until it ends, the task
 // is cancelled, or Start's context ends (the task then stays running and
-// is followed again after a restart).
+// is followed again after a restart; its span ends with roomd.task_status
+// running).
 func (m *Manager) follow(t transcript.Task, w Worker) {
 	m.mu.Lock()
 	base := m.base
@@ -353,6 +366,7 @@ func (m *Manager) follow(t transcript.Task, w Worker) {
 			cancel()
 		}()
 		m.poll(ctx, t, w)
+		m.endSpan(t.ID, transcript.TaskRunning, "") // still open only when roomd is stopping
 	}()
 }
 
@@ -364,6 +378,7 @@ func (m *Manager) poll(ctx context.Context, t transcript.Task, w Worker) {
 	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
+	seen := "" // the last run status recorded on the task's span
 	var deadline <-chan time.Time
 	if w.Timeout > 0 {
 		d := time.NewTimer(time.Until(t.CreatedAt.Add(w.Timeout)))
@@ -385,6 +400,12 @@ func (m *Manager) poll(ctx context.Context, t transcript.Task, w Worker) {
 		case <-tick.C:
 		}
 		run, err := w.Runner.Status(ctx, t.RunID)
+		if err == nil && run.Status != seen {
+			seen = run.Status
+			m.pollEvent(t.ID, run.Status, nil)
+		} else if err != nil && ctx.Err() == nil {
+			m.pollEvent(t.ID, "", err)
+		}
 		if errors.Is(err, hermes.ErrRunNotFound) {
 			m.end(ctx, t, transcript.TaskLost, "the worker no longer knows this run (it probably restarted)")
 			return
@@ -462,6 +483,7 @@ func (m *Manager) end(ctx context.Context, t transcript.Task, status, result str
 	if !ended {
 		return // cancelled meanwhile
 	}
+	m.endSpan(t.ID, status, result)
 	t.Status, t.Result, t.EndedAt = status, result, time.Now()
 	m.o.Log.Info("task: ended", "task", t.ID, "bot", t.Bot, "worker", t.Worker, "status", status,
 		"took", time.Since(t.CreatedAt).Round(time.Second), "chars", len(result))

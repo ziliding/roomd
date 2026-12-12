@@ -404,7 +404,27 @@ type Config struct {
 	Tasks      Tasks              `yaml:"tasks"`
 	CheckIn    CheckIn            `yaml:"check_in"`
 	Encryption Encryption         `yaml:"encryption"`
+	Tracing    Tracing            `yaml:"tracing"`
 }
+
+// Tracing exports OpenTelemetry spans over OTLP/HTTP (internal/tracing).
+// With Enabled false (or the block absent) nothing here is validated and no
+// span leaves the process.
+type Tracing struct {
+	Enabled bool `yaml:"enabled"`
+	// Endpoint is the collector's base URL; roomd posts to
+	// Endpoint/v1/traces (Phoenix: http://host:6006).
+	Endpoint string `yaml:"endpoint"`
+	Project  string `yaml:"project"` // the Phoenix project (default DefaultTracingProject)
+	// APIKeyEnv optionally names the env var whose value is sent as
+	// "Authorization: Bearer <key>".
+	APIKeyEnv string `yaml:"api_key_env"`
+
+	APIKey string `yaml:"-"` // resolved from APIKeyEnv
+}
+
+// DefaultTracingProject is tracing.project when it names none.
+const DefaultTracingProject = "roomd"
 
 // Encryption lets every bot read and post in end-to-end encrypted rooms
 // (docs/design/e2ee.md). With Enabled false (or the block absent) a joined
@@ -912,6 +932,17 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 		}
 	}
 	c.validateWorkers(lookupEnv, fail)
+	if t := &c.Tracing; t.Enabled {
+		if !isHTTPURL(t.Endpoint) {
+			fail("tracing.endpoint must be an http(s) URL")
+		}
+		if t.Project == "" {
+			t.Project = DefaultTracingProject
+		}
+		if t.APIKeyEnv != "" {
+			t.APIKey = resolveEnv(lookupEnv, t.APIKeyEnv, "tracing.api_key_env", fail)
+		}
+	}
 	c.validateRooms(fail)
 	c.validateCheckIn(fail)
 	if c.Router.Enabled {

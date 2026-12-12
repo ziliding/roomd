@@ -130,7 +130,7 @@ func (o *Orchestrator) runCheckIn(ctx context.Context, w *worker, q queued) {
 	if w.checkIn != nil && w.checkIn.Schedule.Loc != nil {
 		loc = w.checkIn.Schedule.Loc
 	}
-	text, out := o.speak(ctx, w, bot, checkin.Instruction(w.roster.User().Display, q.checkIn.quiet, o.now().In(loc)), req)
+	text, out := o.speak(ctx, w, bot, triggerCheckIn, checkin.Instruction(w.roster.User().Display, q.checkIn.quiet, o.now().In(loc)), req)
 	switch out {
 	case silent:
 		log.Info("check-in: the bot had nothing to say", "bot", bot)

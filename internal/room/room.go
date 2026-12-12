@@ -28,6 +28,10 @@
 // undelivered when the worker reaches it, the bot gets a turn of its own to
 // report, posted as a reply to the message that asked for the task.
 //
+// Each bot turn is a roomd.turn span (see trace.go), opened just before its
+// run starts and ended when its result is posted or dropped. The run's own
+// span (native.run or hermes.run) is its child.
+//
 // The user's commands (/reset, /explain) are never recorded as conversation.
 // They go through the same worker queue, so they never race a turn, and they
 // are never coalesced away by a later message.
@@ -569,7 +573,7 @@ func (o *Orchestrator) command(ctx context.Context, w *worker, q queued) {
 		}
 		log.Info("explain", "bot", bot)
 		// One called turn: no router, no chain after it.
-		if _, out := o.speak(ctx, w, bot, commands.ExplainInstruction(w.roster.User().Display), q.msg); out == spoke {
+		if _, out := o.speak(ctx, w, bot, triggerExplain, commands.ExplainInstruction(w.roster.User().Display), q.msg); out == spoke {
 			w.state.BotSpoke(bot, false)
 		}
 	}
@@ -795,7 +799,11 @@ func (o *Orchestrator) turns(ctx context.Context, w *worker, epoch int64, req ma
 		}
 		owed = slices.DeleteFunc(owed, func(b string) bool { return b == next })
 		o.log.Debug("turn decision", "room", w.id, "next", next, "owed", owed, "continuation", continuation, "bot_turns", w.state.BotTurns)
-		text, out := o.speak(ctx, w, next, "", req)
+		trigger := triggerUser
+		if continuation {
+			trigger = triggerBot
+		}
+		text, out := o.speak(ctx, w, next, trigger, "", req)
 		var trig turns.Trigger
 		event := out != silent
 		if event {
@@ -932,6 +940,7 @@ type job struct {
 
 	noticeIDs   []string // task notices in the input, delivered on success
 	postReplyTo string   // a foreground reply is posted as a reply to this event
+	span        *turnSpan
 
 	steers    chan steerReq
 	polling   chan struct{} // closed once the run has ended: no more steers
@@ -956,14 +965,15 @@ type steerReq struct {
 // outcome. A non-empty instruction (used by /explain) is added to the
 // framed delta, and the bot is called even when it has nothing new.
 // req is the message that started the chain: a background result replies
-// to it, and other bots are told the bot is working on it.
-func (o *Orchestrator) speak(ctx context.Context, w *worker, botKey, instruction string, req matrixio.Message) (string, outcome) {
-	return o.speakReplying(ctx, w, botKey, instruction, req, "")
+// to it, and other bots are told the bot is working on it. trigger (one of
+// the trigger* constants) is recorded on the turn's span.
+func (o *Orchestrator) speak(ctx context.Context, w *worker, botKey, trigger, instruction string, req matrixio.Message) (string, outcome) {
+	return o.speakReplying(ctx, w, botKey, trigger, instruction, req, "")
 }
 
 // speakReplying is speak, posting a foreground reply as a Matrix reply to
 // replyTo when that is set.
-func (o *Orchestrator) speakReplying(ctx context.Context, w *worker, botKey, instruction string, req matrixio.Message, replyTo string) (string, outcome) {
+func (o *Orchestrator) speakReplying(ctx context.Context, w *worker, botKey, trigger, instruction string, req matrixio.Message, replyTo string) (string, outcome) {
 	roomID := w.id
 	resets := w.resets.Load()
 	bot, ok := w.bots[botKey]
@@ -1040,7 +1050,8 @@ func (o *Orchestrator) speakReplying(ctx context.Context, w *worker, botKey, ins
 	status := joinLines(w.busyStatus(botKey), o.taskStatus(ctx, w, botKey))
 	framed := FrameNotices(delta, person.Display, instruction, memory, status, notices)
 	att := o.images(ctx, w, bot.Poster, botKey, person.MXID, fresh, log)
-	runCtx := tasks.WithRunMeta(ctx, o.runMeta(w, botKey, req))
+	turnCtx, span := startTurn(ctx, roomID, botKey, trigger, sid, att.input(framed))
+	runCtx := tasks.WithRunMeta(turnCtx, o.runMeta(w, botKey, req))
 	runID, err := bot.Hermes.Start(runCtx, sid, bot.System, att.input(framed), att.images...)
 	if errors.Is(err, hermes.ErrRejected) && len(att.images) > 0 {
 		log.Warn("hermes refused the run with images; retrying without them", "err", err)
@@ -1050,9 +1061,10 @@ func (o *Orchestrator) speakReplying(ctx context.Context, w *worker, botKey, ins
 	if err != nil {
 		// Cursor stays put: the same delta is offered next time.
 		log.Error("starting hermes run", "session", sid, "err", err)
+		span.end("", silent, "starting the run: "+err.Error())
 		return "", silent
 	}
-	j := &job{
+	j := &job{span: span,
 		bot: botKey, runID: runID, sid: sid, upTo: upTo, imgSeq: att.lastSeq, delta: delta, memIDs: memIDs,
 		noticeIDs: noticeIDs, postReplyTo: replyTo,
 		req: req, replyTo: req.EventID, request: o.describeRequest(w, req), resets: resets, start: start,
@@ -1085,6 +1097,7 @@ func (o *Orchestrator) speakReplying(ctx context.Context, w *worker, botKey, ins
 	w.busy[botKey] = j
 	w.mu.Unlock()
 	log.Info("run handed off to the background", "session", sid, "run", runID, "after", w.backgroundAfter)
+	span.event("backgrounded")
 	o.notice(ctx, w, person.Display+" is working on it…")
 	close(j.announced)
 	return "", backgrounded
@@ -1127,6 +1140,7 @@ loop:
 			cancel()
 			log.Warn("roomd is stopping while a run is in flight; it continues in Hermes, but its result will not be posted",
 				"session", j.sid, "running_for", o.now().Sub(j.start).Round(time.Second))
+			j.span.end("", silent, "roomd stopped with the run in flight")
 			return
 		case <-typingTick.C:
 			typing(ctx, true)
@@ -1188,6 +1202,7 @@ loop:
 	case w.inbox <- queued{result: j, epoch: w.userEpoch.Load()}:
 	case <-ctx.Done():
 		log.Warn("roomd is stopping; a finished background result will not be posted", "session", j.sid)
+		j.span.end("", silent, "roomd stopped before the result was posted")
 	}
 }
 
@@ -1198,7 +1213,9 @@ const statusTimeout = "timeout"
 // bookkeeping, cleanup and posting. A foreground result is posted as a
 // plain message; a background one as a reply to the message that asked for
 // it, after which the bot is free again.
-func (o *Orchestrator) finish(ctx context.Context, w *worker, j *job, background bool) (string, outcome) {
+func (o *Orchestrator) finish(ctx context.Context, w *worker, j *job, background bool) (text string, out outcome) {
+	failure := ""
+	defer func() { j.span.end(text, out, failure) }()
 	roomID, botKey := w.id, j.bot
 	person, _ := w.roster.ByKey(botKey)
 	log := o.log.With("room", roomID, "bot", botKey, "session", j.sid)
@@ -1222,6 +1239,7 @@ func (o *Orchestrator) finish(ctx context.Context, w *worker, j *job, background
 		// Cursor stays put: the same delta (and any steered message) is
 		// offered next time.
 		log.Error("hermes run produced no reply", "run", j.runID, "status", j.run.Status, "err", err)
+		failure = "no reply: " + err.Error()
 		if j.imgSeq > 0 && j.run.Status == "failed" {
 			log.Warn("the run carried images; the retry leaves them out")
 			w.mu.Lock()

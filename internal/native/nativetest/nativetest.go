@@ -45,8 +45,11 @@ type Reply struct {
 	Content      string
 	ToolCalls    []ToolCall
 	FinishReason string // default "stop"
-	Status       int
-	Body         string
+	// PromptTokens and CompletionTokens, when either is set, are sent as
+	// the response's usage (total: their sum).
+	PromptTokens, CompletionTokens int
+	Status                         int
+	Body                           string
 }
 
 // Server is the fake. Set Handle before the first request.
@@ -170,10 +173,15 @@ func (s *Server) serve(w http.ResponseWriter, hr *http.Request) {
 			reply.FinishReason = "tool_calls"
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"choices": []map[string]any{{"index": 0, "message": message, "finish_reason": reply.FinishReason}},
-	})
+	}
+	if reply.PromptTokens+reply.CompletionTokens > 0 {
+		resp["usage"] = map[string]int{"prompt_tokens": reply.PromptTokens, "completion_tokens": reply.CompletionTokens,
+			"total_tokens": reply.PromptTokens + reply.CompletionTokens}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // parseContent reads a message's content: absent or null (an assistant

@@ -366,6 +366,38 @@ profile's own memory.
   Those entries are tagged `platform: api_server` with session ids starting
   `grp-`, so they are easy to find and delete.
 
+### Tracing (optional)
+
+With `tracing.enabled`, roomd exports OpenTelemetry spans over OTLP/HTTP to
+`<tracing.endpoint>/v1/traces`, for Phoenix or any OTLP collector. Span
+attributes use the OpenInference names, so Phoenix shows each prompt,
+reply, model call, tool call and token count. Every span carries the
+resource attribute `openinference.project.name` = `tracing.project`.
+
+```
+roomd.turn            one bot turn: room, bot, trigger (user, bot, check-in, notice, explain),
+│                     session id, the framed input, the posted reply, outcome
+├─ native.run         a native bot's run: rounds, output
+│  ├─ llm             one model call: model, input and output messages, token counts
+│  └─ tool            one tool call: name, arguments, result
+└─ hermes.run         a Hermes bot's run: profile, run id, output
+
+task                  a delegated task: its own root span, linked to the delegate tool span;
+├─ worker.poll        events: one per run status seen
+└─ hermes.run         the worker's run (its tool calls stay in Hermes; join them by session.id)
+```
+
+- **Spans hold conversations.** Inputs and outputs are the full text the
+  bots and workers saw and wrote; images appear as one-line notes.
+- **A task outlives its turn,** so it is a root span with a link, not a
+  child. After a restart, a task that is still running gets a new `task`
+  span with `roomd.resumed` set and no link.
+- **Unfinished spans:** when roomd stops, a turn whose run is in flight
+  ends with an error status, and a running task's span ends with
+  `roomd.task_status` = `running`. A Hermes run that roomd never polls to
+  its end leaves no `hermes.run` span.
+- **Without tracing** no exporter starts and every span is a no-op.
+
 ### Encrypted rooms (optional)
 
 With `encryption.enabled`, every bot holds a Matrix encryption device and
@@ -461,6 +493,10 @@ deploy/roomd.service        systemd user unit
   `get_delegate_result` returns, default 8000).
 - **`router`:** `enabled`, `base_url` (including `/v1`), `model`, `key_env`,
   `timeout`, `window`, `json_mode`, `log_file`.
+- **`tracing`:** `enabled`, `endpoint` (the collector's base URL; roomd
+  appends `/v1/traces`), `project` (default `roomd`), `api_key_env`
+  (optional; sent as `Authorization: Bearer <key>`). See
+  [Tracing](#tracing-optional).
 - **`check_in`:** `enabled`, `after`, `jitter`, `quiet_hours`, `timezone`,
   `max_unanswered` (see [Check-ins](#check-ins-optional)). `timezone`
   defaults to the host's local time, which is UTC in Docker.
@@ -537,6 +573,7 @@ roomd refuses to start on:
 - duplicate display names or room ids, or a room alias instead of a room id;
 - a notifier outside its room's cast;
 - a room with `router: true` while `router.enabled` is off;
+- with `tracing.enabled`, a `tracing.endpoint` that is not an http(s) URL;
 - a room setting (`listener`, `group_rules_file`, `max_bot_turns`,
   `background_after`) at the top level, or `listener` on a room (now
   `notifier`);
@@ -646,8 +683,8 @@ overwrites the homelab's copies.
   same path as on the host (see `compose.yaml`).
 
 roomd opens no ports. It only connects out to the homeserver, Hermes and,
-optionally, Hindsight and the router endpoint, and everything stays on the
-tailnet.
+optionally, Hindsight, the router endpoint and the tracing collector, and
+everything stays on the tailnet.
 
 ### Inspecting group memory
 
@@ -692,6 +729,7 @@ internal/tasks        delegated tasks: worker runs, polling, recovery after a re
 internal/hindsight    Hindsight HTTP client (recall, retain, banks)
 internal/memory       recall block and once-per-conversation retain
 internal/room         the orchestrator: one worker per room, the turn chain, background runs, check-ins
+internal/tracing      OTLP export and OpenInference attribute names; tracingtest is a fake collector
 ```
 
 ## License

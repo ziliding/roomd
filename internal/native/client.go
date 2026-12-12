@@ -13,7 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ziliding/hermes-roomd/internal/hermes"
+	"github.com/ziliding/hermes-roomd/internal/tracing"
 )
 
 // Client calls one model on an OpenAI-compatible /chat/completions endpoint.
@@ -119,6 +123,15 @@ type chatResponse struct {
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage Usage `json:"usage"`
+}
+
+// Usage is the token count an endpoint reports for one call (zero when it
+// reports none).
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
 // Answer is the model's reply to one call.
@@ -126,13 +139,54 @@ type Answer struct {
 	Content      string // with any <think>…</think> block removed
 	ToolCalls    []ToolCall
 	FinishReason string // "length" means max_tokens cut it short
+	Usage        Usage
 }
 
 var thinkRe = regexp.MustCompile(`(?is)<think>.*?</think>`)
 
 // Chat sends msgs, offering tools (none: a plain chat call), and returns the
-// first choice. Any error means the call produced nothing usable.
+// first choice. Any error means the call produced nothing usable. Each call
+// is an llm span: the messages sent (images as one-line notes), the answer,
+// the model and the token counts.
 func (c *Client) Chat(ctx context.Context, msgs []Message, tools []Tool) (Answer, error) {
+	ctx, span := tracing.Tracer().Start(ctx, "llm", trace.WithAttributes(
+		tracing.Kind(tracing.KindLLM), attribute.String(tracing.LLMModelName, c.Model)))
+	defer span.End()
+	in := make([]tracing.Message, len(msgs))
+	for i, m := range msgs {
+		in[i] = traceMessage(m)
+	}
+	span.SetAttributes(tracing.Messages(tracing.LLMInputMessages, in)...)
+	for i, t := range tools {
+		span.SetAttributes(attribute.String(fmt.Sprintf("%s.%d.tool.name", tracing.LLMTools, i), t.Function.Name))
+	}
+	ans, err := c.chat(ctx, msgs, tools)
+	if err != nil {
+		tracing.Fail(span, "", err)
+		return ans, err
+	}
+	span.SetAttributes(tracing.Messages(tracing.LLMOutputMessages, []tracing.Message{
+		traceMessage(Message{Role: "assistant", Content: ans.Content, ToolCalls: ans.ToolCalls})})...)
+	span.SetAttributes(attribute.String("llm.finish_reason", ans.FinishReason))
+	if u := ans.Usage; u != (Usage{}) {
+		span.SetAttributes(
+			attribute.Int(tracing.LLMPromptTokens, u.PromptTokens),
+			attribute.Int(tracing.LLMCompletionTokens, u.CompletionTokens),
+			attribute.Int(tracing.LLMTotalTokens, u.TotalTokens))
+	}
+	return ans, nil
+}
+
+// traceMessage is m as a span records it.
+func traceMessage(m Message) tracing.Message {
+	t := tracing.Message{Role: m.Role, Content: withImageNotes(m.Content, m.Images), ToolCallID: m.ToolCallID}
+	for _, c := range m.ToolCalls {
+		t.ToolCalls = append(t.ToolCalls, tracing.ToolCall{ID: c.ID, Name: c.Function.Name, Arguments: c.Function.Arguments})
+	}
+	return t
+}
+
+func (c *Client) chat(ctx context.Context, msgs []Message, tools []Tool) (Answer, error) {
 	body, err := json.Marshal(chatRequest{Model: c.Model, Messages: msgs, Tools: tools, Temperature: c.Temperature, MaxTokens: c.MaxTokens})
 	if err != nil {
 		return Answer{}, err
@@ -166,7 +220,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, tools []Tool) (Answer
 	ch := cr.Choices[0]
 	return Answer{
 		Content:   strings.TrimSpace(thinkRe.ReplaceAllString(ch.Message.Content, "")),
-		ToolCalls: ch.Message.ToolCalls, FinishReason: ch.FinishReason,
+		ToolCalls: ch.Message.ToolCalls, FinishReason: ch.FinishReason, Usage: cr.Usage,
 	}, nil
 }
 

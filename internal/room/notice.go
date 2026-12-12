@@ -94,7 +94,7 @@ func (o *Orchestrator) runNotice(ctx context.Context, w *worker, q queued) {
 	}
 	epoch := w.userEpoch.Load()
 	log.Info("notice turn: reporting ended tasks", "tasks", len(pending))
-	text, out := o.speakReplying(ctx, w, bot, noticeInstruction(w.roster.User().Display), matrixio.Message{}, replyTo)
+	text, out := o.speakReplying(ctx, w, bot, triggerNotice, noticeInstruction(w.roster.User().Display), matrixio.Message{}, replyTo)
 	if out != spoke {
 		return
 	}

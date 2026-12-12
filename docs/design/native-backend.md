@@ -1,8 +1,9 @@
 # Native backend: a minimal character harness inside roomd
 
 Status: phases 1, 2 and 4 are done (`internal/native`, `internal/tasks`,
-`internal/room/notice.go`; every character's DM runs in roomd); phases 3
-and 5 are not.
+`internal/room/notice.go`; every character's DM runs in roomd). Phase 3 is
+implemented (`internal/tracing`, the `tracing` config block) and awaits its
+check in Phoenix. Phase 5 is not started.
 
 ## Goal
 
@@ -540,6 +541,21 @@ and token counts.
 
 Hermes bots get `roomd.turn` and a `hermes.run` span with the run id, so
 both backends can be compared in one place.
+
+As implemented:
+
+- Every span comes from `tracing.Tracer()` on the global provider; `cmd/roomd`
+  installs an OTLP/HTTP exporter when `tracing.enabled`, and flushes it at
+  exit.
+- `roomd.turn` opens just before the run starts and ends when the result
+  is posted or dropped. Its triggers are user, bot, check-in, notice and
+  explain; a hand-off to the background is an event on it.
+- `hermes.run` lives in `hermes.Client`: Start opens it, the first terminal
+  Status ends it. The worker's run is a `hermes.run` under `task`.
+- `worker.poll` is recorded once per run status seen, not once per poll.
+- A task still running after a restart gets a new `task` span marked
+  `roomd.resumed`, without a link: the tool span it came from is not
+  stored.
 
 ## Migration of Eve's DM
 

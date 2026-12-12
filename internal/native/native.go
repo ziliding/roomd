@@ -26,6 +26,9 @@
 //     the orchestrator then retries it with the images as notes.
 //   - Steering is always refused. Runs live in this process only, so none is
 //     ever unknown after a restart.
+//   - A run is a native.run span under the span on Start's context, with
+//     one llm span per model call and one tool span per tool call (see
+//     internal/tracing). Delegate links its task to the tool span.
 package native
 
 import (
@@ -38,8 +41,12 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/tasks"
+	"github.com/ziliding/hermes-roomd/internal/tracing"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 )
 
@@ -142,6 +149,12 @@ func (r *Runner) Start(ctx context.Context, sessionID, instructions, input strin
 
 func (r *Runner) execute(ctx context.Context, id, sessionID, system, input string, images []hermes.Image) {
 	log := r.o.Log.With("run", id, "session", sessionID)
+	ctx, span := tracing.Tracer().Start(ctx, "native.run", trace.WithAttributes(
+		tracing.Kind(tracing.KindAgent), attribute.String(tracing.SessionID, sessionID),
+		attribute.String("roomd.run_id", id), attribute.String("roomd.bot", r.o.Bot),
+		attribute.String(tracing.InputValue, withImageNotes(input, images))))
+	rounds := 0
+	defer func() { r.endSpan(span, id, rounds) }()
 	meta, haveMeta := tasks.MetaFrom(ctx)
 	stored, err := r.o.History.NativeHistory(ctx, sessionID)
 	if err != nil {
@@ -165,6 +178,7 @@ func (r *Runner) execute(ctx context.Context, id, sessionID, system, input strin
 	start := time.Now()
 	var ans Answer
 	for round := 1; ; round++ {
+		rounds = round
 		ans, err = r.o.Client.Chat(ctx, msgs, r.tools)
 		if err != nil {
 			r.fail(ctx, id, err)
@@ -190,7 +204,7 @@ func (r *Runner) execute(ctx context.Context, id, sessionID, system, input strin
 			if ctx.Err() != nil {
 				return // stopped: Stop has set the status
 			}
-			out := r.callTool(ctx, meta, haveMeta, call)
+			out := r.tracedTool(ctx, meta, haveMeta, call)
 			log.Info("native: tool call", "tool", call.Function.Name, "args", call.Function.Arguments, "result", out)
 			res := Message{Role: "tool", Content: out, ToolCallID: call.ID}
 			msgs, added = append(msgs, res), append(added, res)
@@ -217,6 +231,36 @@ func (r *Runner) execute(ctx context.Context, id, sessionID, system, input strin
 		return
 	}
 	r.endLocked(id, hermes.Run{Status: hermes.StatusCompleted, Output: ans.Content, Partial: ans.FinishReason == "length"})
+}
+
+// tracedTool runs callTool inside a tool span. Delegate links the task it
+// starts to this span.
+func (r *Runner) tracedTool(ctx context.Context, meta tasks.RunMeta, haveMeta bool, call ToolCall) string {
+	ctx, span := tracing.Tracer().Start(ctx, "tool", trace.WithAttributes(
+		tracing.Kind(tracing.KindTool), attribute.String(tracing.ToolName, call.Function.Name),
+		attribute.String(tracing.ToolCallID, call.ID), attribute.String(tracing.InputValue, call.Function.Arguments)))
+	defer span.End()
+	out := r.callTool(ctx, meta, haveMeta, call)
+	span.SetAttributes(attribute.String(tracing.OutputValue, out))
+	if strings.HasPrefix(out, `{"error"`) {
+		tracing.Fail(span, "the tool refused the call", nil)
+	}
+	return out
+}
+
+// endSpan ends a run's native.run span with the run's outcome.
+func (r *Runner) endSpan(span trace.Span, id string, rounds int) {
+	r.mu.Lock()
+	st := r.runs[id].state
+	r.mu.Unlock()
+	span.SetAttributes(attribute.Int("native.rounds", rounds), attribute.String("roomd.run_status", st.Status))
+	switch st.Status {
+	case hermes.StatusCompleted:
+		span.SetAttributes(attribute.String(tracing.OutputValue, st.Output), attribute.Bool("roomd.partial", st.Partial))
+	case hermes.StatusFailed:
+		tracing.Fail(span, st.Error, nil)
+	}
+	span.End()
 }
 
 // withImageNotes is the stored form of a user message: its text and one

@@ -6,6 +6,10 @@
 // from its own database. roomd then polls GET /v1/runs/{id} until the run is
 // terminal, and can steer (POST .../steer) or stop (POST .../stop) it while
 // it runs.
+//
+// Each run started through a Client is a hermes.run span, a child of the
+// span on Start's context, ended by the first Status that reports the run
+// terminal or unknown to Hermes.
 package hermes
 
 import (
@@ -19,9 +23,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ziliding/hermes-roomd/internal/silence"
+	"github.com/ziliding/hermes-roomd/internal/tracing"
 )
 
 // Client talks to one profile (the profile is chosen by BaseURL).
@@ -34,6 +43,8 @@ type Client struct {
 	MaxRetries429 int                                        // default 3
 	MaxBackoff    time.Duration                              // cap on a single 429 wait, default 60s
 	Sleep         func(context.Context, time.Duration) error // injectable for tests
+
+	spans sync.Map // run id → its open hermes.run span (trace.Span)
 }
 
 // RequestTimeout bounds each HTTP request. Runs are asynchronous, so no
@@ -190,7 +201,47 @@ type runStatus struct {
 // Start creates a run for sessionID and returns its id. instructions is the
 // fixed system prompt (byte-identical on every call); input is the delta,
 // and images (if any) are attached after it.
+//
+// The run is a hermes.run span, a child of the span on ctx. It ends when
+// Status first reports the run terminal or unknown to Hermes; a run that is
+// never polled to its end leaves no span.
 func (c *Client) Start(ctx context.Context, sessionID, instructions, input string, images ...Image) (string, error) {
+	_, span := tracing.Tracer().Start(ctx, "hermes.run", trace.WithAttributes(
+		tracing.Kind(tracing.KindAgent), attribute.String(tracing.SessionID, sessionID),
+		attribute.String("hermes.profile", c.BaseURL), attribute.String(tracing.InputValue, input),
+		attribute.Int("hermes.images", len(images))))
+	id, err := c.start(ctx, sessionID, instructions, input, images)
+	if err != nil {
+		tracing.Fail(span, "", err)
+		span.End()
+		return "", err
+	}
+	span.SetAttributes(attribute.String("roomd.run_id", id))
+	c.spans.Store(id, span)
+	return id, nil
+}
+
+// endSpan ends run id's span with its final state (err: Hermes no longer
+// knows the run).
+func (c *Client) endSpan(id string, r Run, err error) {
+	v, ok := c.spans.LoadAndDelete(id)
+	if !ok {
+		return
+	}
+	span := v.(trace.Span)
+	if err != nil {
+		tracing.Fail(span, "", err)
+	} else {
+		span.SetAttributes(attribute.String("roomd.run_status", r.Status), attribute.String(tracing.OutputValue, r.Output),
+			attribute.Bool("roomd.partial", r.Partial), attribute.String("hermes.turn_exit_reason", r.TurnExitReason))
+		if r.Status != StatusCompleted && !r.Partial {
+			tracing.Fail(span, r.Status+": "+r.Error, nil)
+		}
+	}
+	span.End()
+}
+
+func (c *Client) start(ctx context.Context, sessionID, instructions, input string, images []Image) (string, error) {
 	body, err := json.Marshal(runRequest{Model: c.Model, Input: runInput(input, images), SessionID: sessionID, Instructions: instructions})
 	if err != nil {
 		return "", err
@@ -237,7 +288,9 @@ func (c *Client) Status(ctx context.Context, runID string) (Run, error) {
 		return Run{}, err
 	}
 	if code == http.StatusNotFound {
-		return Run{}, fmt.Errorf("%w: %s", ErrRunNotFound, errorMessage(raw))
+		err := fmt.Errorf("%w: %s", ErrRunNotFound, errorMessage(raw))
+		c.endSpan(runID, Run{}, err)
+		return Run{}, err
 	}
 	if code != http.StatusOK {
 		return Run{}, fmt.Errorf("run status: HTTP %d: %s", code, errorMessage(raw))
@@ -246,10 +299,14 @@ func (c *Client) Status(ctx context.Context, runID string) (Run, error) {
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return Run{}, fmt.Errorf("bad run status JSON: %v", err)
 	}
-	return Run{
+	r := Run{
 		ID: runID, Status: st.Status, Output: st.Output, Error: looseString(st.Error),
 		PendingSteer: looseString(st.PendingSteer), Partial: st.Partial, TurnExitReason: st.TurnExitReason, AdmissionID: st.AdmissionID, ExecutionGeneration: st.ExecutionGeneration,
-	}, nil
+	}
+	if r.Terminal() {
+		c.endSpan(runID, r, nil)
+	}
+	return r, nil
 }
 
 // Steer injects text into a running run. A 409 (the run is not accepting

@@ -29,6 +29,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/roster"
 	"github.com/ziliding/hermes-roomd/internal/router"
 	"github.com/ziliding/hermes-roomd/internal/tasks"
+	"github.com/ziliding/hermes-roomd/internal/tracing"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 	"github.com/ziliding/hermes-roomd/internal/turns"
 )
@@ -72,6 +73,20 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	files, err := media.NewFiles(cfg.MediaDirs, media.MaxFileBytes)
 	if err != nil {
 		return fmt.Errorf("media_dirs: %w", err)
+	}
+	if t := cfg.Tracing; t.Enabled {
+		shutdown, err := tracing.Setup(ctx, tracing.Config{Endpoint: t.Endpoint, Project: t.Project, APIKey: t.APIKey})
+		if err != nil {
+			return fmt.Errorf("tracing: %w", err)
+		}
+		defer func() {
+			// Flush the spans still queued, even though ctx has ended.
+			c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if err := shutdown(c); err != nil {
+				log.Warn("tracing: flushing spans at exit", "err", err)
+			}
+		}()
 	}
 	store, err := transcript.Open(ctx, cfg.StateDB)
 	if err != nil {
@@ -169,7 +184,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	}()
 	log.Info("roomd ready", "rooms", len(cfg.Rooms), "bots", len(keys), "sync_loops", syncing,
 		"router", cfg.Router.Enabled, "router_model", cfg.Router.Model, "encryption", cfg.Encryption.Enabled,
-		"memory", cfg.Memory.Enabled, "retainers", len(retainers), "summary_model", cfg.Memory.Retain.Summary.Model, "media_dirs", len(cfg.MediaDirs))
+		"tracing", cfg.Tracing.Enabled, "memory", cfg.Memory.Enabled, "retainers", len(retainers), "summary_model", cfg.Memory.Retain.Summary.Model, "media_dirs", len(cfg.MediaDirs))
 
 	// One sync loop per bot, over its own rooms: each event arrives once per
 	// bot in its room, and the orchestrator handles the first. A loop retries
