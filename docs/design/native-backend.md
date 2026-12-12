@@ -1,9 +1,8 @@
 # Native backend: a minimal character harness inside roomd
 
-Status: phases 1, 2 and 4 are done (`internal/native`, `internal/tasks`,
-`internal/room/notice.go`; every character's DM runs in roomd). Phase 3 is
-implemented (`internal/tracing`, the `tracing` config block) and awaits its
-check in Phoenix. Phase 5 is not started.
+Status: phases 1 to 4 are done (`internal/native`, `internal/tasks`,
+`internal/room/notice.go`, `internal/tracing`; every character's DM runs in
+roomd and is traced to Phoenix). Phase 5 is not started.
 
 ## Goal
 
@@ -610,7 +609,9 @@ follow-up naming a different worker is refused; a
 Done when a real task runs end to end in the test room.
 
 **3. Tracing.** OTLP export, the spans above. Done when one user message
-shows in Phoenix from `roomd.turn` down to the `task` span and its link.
+shows in Phoenix from `roomd.turn` down to the `task` span and its link. Done: Phoenix
+keeps no span links, so the task is joined to its turn by
+`roomd.delegate.trace_id` (see "As implemented" under Tracing).
 
 **4. Eve's DM moves to roomd** (the migration above).
 
