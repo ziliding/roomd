@@ -320,6 +320,9 @@ deploy/roomd.yaml           your config (git-ignored)
 deploy/roomd.env.example    secrets template (committed)
 deploy/roomd.env            your secrets (git-ignored)
 deploy/rules/               group rules; {{name}} {{user}} {{others}} are filled in per bot
+                            (only rules.md, the default, is committed; per-room rules files are git-ignored)
+deploy/personas/            persona files of native bots (git-ignored)
+deploy/deploy.sh            builds and installs roomd on the homelab (mise run deploy)
 deploy/roomd.service        systemd user unit
 ```
 
@@ -466,14 +469,15 @@ mise run deploy -- --no-restart  # upload only
 mise run logs                    # follow the service log
 ```
 
-What `scripts/deploy.sh` does:
+What `deploy/deploy.sh` does:
 
 - **Builds:** cross-builds for the homelab's CPU.
 - **Shows changes:** diffs `roomd.yaml` against the homelab's copy, and
   compares the variable names (never the values) in `roomd.env`.
 - **Uploads:**
   - the binary to `~/.local/bin/roomd`, swapped in atomically;
-  - `roomd.yaml`, `roomd.env` and `rules/` to `~/.config/roomd/`;
+  - `roomd.yaml`, `roomd.env`, `rules/` and `personas/` to
+    `~/.config/roomd/`;
   - the unit to `~/.config/systemd/user/`.
 - **Restarts:** restarts roomd. If roomd doesn't come back up, it prints the
   last log lines and exits non-zero.

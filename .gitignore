@@ -4,6 +4,11 @@ roomd.db*
 !deploy/roomd.env.example
 /roomd
 deploy/data/
+# personas are private; deploy/deploy.sh copies them to the host
+deploy/personas/
+# only the default group rules are shared; per-room rules files stay local
+deploy/rules/*
+!deploy/rules/rules.md
 /roomd-linux
 dist/
 roomd-linux

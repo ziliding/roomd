@@ -14,7 +14,7 @@ func TestGroupMatcher(t *testing.T) {
 		{"what do you all think", true},
 		{"EVERYBODY, listen", true},
 		{"all good, thanks", false},
-		{"Noir, what do you think?", false},
+		{"Cleo, what do you think?", false},
 		{"everyoneelse", false},
 	}
 	for _, tt := range tests {

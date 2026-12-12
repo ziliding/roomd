@@ -27,8 +27,8 @@ An eval set is JSONL. Each line is one line of `router.log_file` (a
  "expect": {
    "addressed_to": "all",
    "user_question_pending": false,
-   "plan": ["Noir", "Uta", "Shiori", "Velvet"],
-   "first": "Uta",
+   "plan": ["Ada", "Cleo", "Bram", "Dex"],
+   "first": "Cleo",
    "note": "why this is the right answer"}}
 ```
 

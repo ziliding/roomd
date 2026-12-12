@@ -11,6 +11,7 @@
 #   deploy/roomd.yaml    -> ~/.config/roomd/roomd.yaml (git-ignored; your real config)
 #   deploy/roomd.env     -> ~/.config/roomd/roomd.env  (git-ignored; secrets, chmod 600)
 #   deploy/rules/        -> ~/.config/roomd/rules/     (mirrored: files removed here are removed there)
+#   deploy/personas/     -> ~/.config/roomd/personas/  (git-ignored; mirrored, when it exists)
 #   deploy/roomd.service -> ~/.config/systemd/user/roomd.service
 set -euo pipefail
 
@@ -67,9 +68,16 @@ ssh "$host" 'mkdir -p ~/.local/bin ~/.config/roomd ~/.config/systemd/user'
 scp -q "$bin" "$host:.local/bin/roomd.new"
 scp -q deploy/roomd.yaml "$host:.config/roomd/roomd.yaml"
 ssh "$host" 'umask 077 && cat > ~/.config/roomd/roomd.env.new && mv ~/.config/roomd/roomd.env.new ~/.config/roomd/roomd.env' < deploy/roomd.env
-# Mirror deploy/rules/ (no macOS ._ files or extended attributes in the tarball).
-COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C deploy -cf - rules | ssh "$host" \
-  'cd ~/.config/roomd && rm -rf rules.new && mkdir rules.new && tar -xf - -C rules.new --strip-components=1 && rm -rf rules && mv rules.new rules'
+# Mirror deploy/rules/ and deploy/personas/ (no macOS ._ files or extended
+# attributes in the tarball).
+mirror() {
+  COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C deploy -cf - "$1" | ssh "$host" \
+    "cd ~/.config/roomd && rm -rf $1.new && mkdir $1.new && tar -xf - -C $1.new --strip-components=1 && rm -rf $1 && mv $1.new $1"
+}
+mirror rules
+if [[ -d deploy/personas ]]; then
+  mirror personas
+fi
 scp -q deploy/roomd.service "$host:.config/systemd/user/roomd.service"
 ssh "$host" 'chmod +x ~/.local/bin/roomd.new && mv ~/.local/bin/roomd.new ~/.local/bin/roomd && systemctl --user daemon-reload'
 
