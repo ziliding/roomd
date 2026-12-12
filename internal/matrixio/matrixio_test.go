@@ -295,3 +295,50 @@ func TestToReaction(t *testing.T) {
 		}
 	}
 }
+
+// JoinInvited accepts only the configured user's invites, only to the rooms
+// asked about, and leaves joined rooms alone.
+func TestJoinInvited(t *testing.T) {
+	invite := func(from string) string {
+		return `{"invite_state":{"events":[{"type":"m.room.member","state_key":"@ada:z","sender":"` + from +
+			`","content":{"membership":"invite"}}]}}`
+	}
+	var joins []string
+	var filter string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/joined_rooms"):
+			io.WriteString(w, `{"joined_rooms":["!joined"]}`)
+		case strings.HasSuffix(r.URL.Path, "/sync"):
+			filter = r.URL.Query().Get("filter")
+			io.WriteString(w, `{"next_batch":"s1","rooms":{"invite":{"!mine":`+invite("@alex:z")+`,"!theirs":`+invite("@mallory:z")+`}}}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/join"):
+			joins = append(joins, r.URL.Path)
+			io.WriteString(w, `{"room_id":"x"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"errcode":"M_NOT_FOUND"}`)
+		}
+	}))
+	defer srv.Close()
+	cli, err := mautrix.NewClient(srv.URL, "@ada:z", "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := JoinInvited(context.Background(), cli, []string{"!joined", "!mine", "!theirs", "!none"}, "@alex:z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "!mine" || len(joins) != 1 || !strings.Contains(joins[0], "!mine") {
+		t.Fatalf("joined %v, join requests %v; want only !mine", got, joins)
+	}
+	if strings.Contains(filter, "!joined") || !strings.Contains(filter, "!mine") {
+		t.Fatalf("sync filter %s: want only the rooms not joined yet", filter)
+	}
+
+	joins = nil
+	if got, _ := JoinInvited(context.Background(), cli, []string{"!joined"}, "@alex:z"); len(got) != 0 || len(joins) != 0 {
+		t.Fatalf("all joined: joined %v, requests %v", got, joins)
+	}
+}

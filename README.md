@@ -481,8 +481,8 @@ roomd refuses to start on:
 - duplicate display names or room ids, or a room alias instead of a room id;
 - a listener outside its room's cast;
 - a token that belongs to another user (`whoami`);
-- an encrypted room, or a bot that hasn't joined one of its rooms (an invite it
-  hasn't accepted counts as not joined: roomd never accepts invites);
+- an encrypted room, or a bot that hasn't joined one of its rooms and has no
+  invite from `user` to it (roomd accepts that invite first);
 - a `media_dirs` entry that doesn't exist on the host it runs on.
 
 `roomd -check -config <file>` runs the same config validation and exits.
@@ -517,8 +517,10 @@ Do this once, before the first message in a group room.
      -d '{"type":"m.login.password","identifier":{"type":"m.id.user","user":"ada"},
           "password":"<password>","device_id":"ROOMD","initial_device_display_name":"roomd"}'
    ```
-   Put each `access_token` in `ROOMD_<BOT>_TOKEN`. roomd doesn't accept
-   invites, so join each bot to its rooms yourself.
+   Put each `access_token` in `ROOMD_<BOT>_TOKEN`. Invite each bot to its
+   rooms from your own account (`user`): at startup roomd accepts those
+   invites for the rooms in its config. It leaves invites from anyone else,
+   and to rooms not in its config, alone.
 4. **Unencrypted rooms.** Encryption can't be turned off later. Create the
    room with encryption off in Element Web/Desktop, or through the API (the
    result is unencrypted):

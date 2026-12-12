@@ -97,12 +97,22 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		log.Info("pruned idle native sessions", "messages", n)
 	}
 
-	// Every bot must have joined each of its rooms, and none may be encrypted.
+	// Every bot joins the rooms of its own that the user invited it to; then
+	// it must have joined each of them, and none may be encrypted.
 	var roomErrs []error
 	for _, k := range keys {
-		if rooms := cfg.RoomsOf(k); len(rooms) > 0 {
-			roomErrs = append(roomErrs, matrixio.CheckRooms(ctx, senders[k].Client(), rooms))
+		rooms := cfg.RoomsOf(k)
+		if len(rooms) == 0 {
+			continue
 		}
+		joined, err := matrixio.JoinInvited(ctx, senders[k].Client(), rooms, cfg.User)
+		for _, r := range joined {
+			log.Info("accepted the user's invite", "bot", k, "room", r)
+		}
+		if err != nil {
+			log.Warn("accepting invites", "bot", k, "err", err)
+		}
+		roomErrs = append(roomErrs, matrixio.CheckRooms(ctx, senders[k].Client(), rooms))
 	}
 	if err := errors.Join(roomErrs...); err != nil {
 		return err

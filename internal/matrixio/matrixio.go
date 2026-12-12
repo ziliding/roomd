@@ -6,6 +6,7 @@ package matrixio
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -183,10 +184,70 @@ func (s *Sender) SendNotice(ctx context.Context, roomID, text string) (string, e
 // Client exposes the underlying mautrix client (the listener reuses one).
 func (s *Sender) Client() *mautrix.Client { return s.cli }
 
+// JoinInvited accepts the pending invites of the bot behind cli to any of
+// rooms that inviter sent, and returns the rooms it joined. Invites to other
+// rooms, and invites from anyone else, are left as they are.
+func JoinInvited(ctx context.Context, cli *mautrix.Client, rooms []string, inviter string) ([]string, error) {
+	joined, err := cli.JoinedRooms(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing the rooms %s has joined: %w", cli.UserID, err)
+	}
+	in := map[id.RoomID]bool{}
+	for _, r := range joined.JoinedRooms {
+		in[r] = true
+	}
+	var missing []id.RoomID
+	for _, r := range rooms {
+		if !in[id.RoomID(r)] {
+			missing = append(missing, id.RoomID(r))
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	// One sync, no timeline: its invite section names who invited the bot.
+	filter, err := json.Marshal(mautrix.Filter{
+		Room:        &mautrix.RoomFilter{Rooms: missing, Timeline: &mautrix.FilterPart{Limit: 1}},
+		Presence:    &mautrix.FilterPart{NotTypes: []event.Type{{Type: "*"}}},
+		AccountData: &mautrix.FilterPart{NotTypes: []event.Type{{Type: "*"}}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := cli.SyncRequest(ctx, 0, "", string(filter), false, event.PresenceOffline)
+	if err != nil {
+		return nil, fmt.Errorf("reading the invites of %s: %w", cli.UserID, err)
+	}
+	var out []string
+	var errs []error
+	for _, r := range missing {
+		inv := resp.Rooms.Invite[r]
+		if inv == nil || inviterOf(inv.State.Events, cli.UserID.String()) != inviter {
+			continue
+		}
+		if _, err := cli.JoinRoomByID(ctx, r); err != nil {
+			errs = append(errs, fmt.Errorf("room %s: %s accepting the invite: %w", r, cli.UserID, err))
+			continue
+		}
+		out = append(out, r.String())
+	}
+	return out, errors.Join(errs...)
+}
+
+// inviterOf returns who sent the invite of user among invite state events.
+func inviterOf(events []*event.Event, user string) string {
+	for _, e := range events {
+		if e.Type == event.StateMember && e.StateKey != nil && *e.StateKey == user && e.Content.Raw["membership"] == "invite" {
+			return e.Sender.String()
+		}
+	}
+	return ""
+}
+
 // CheckRooms fails if the bot behind cli has not joined a room (an invite
-// it has not accepted counts as not joined: roomd never accepts invites, and
-// /sync delivers nothing from such a room), or if a room is end-to-end
-// encrypted (roomd cannot read or send encrypted messages).
+// it has not accepted counts as not joined: /sync delivers nothing from such
+// a room; see JoinInvited), or if a room is end-to-end encrypted (roomd
+// cannot read or send encrypted messages).
 func CheckRooms(ctx context.Context, cli *mautrix.Client, rooms []string) error {
 	joined, err := cli.JoinedRooms(ctx)
 	if err != nil {
@@ -199,7 +260,7 @@ func CheckRooms(ctx context.Context, cli *mautrix.Client, rooms []string) error 
 	var errs []error
 	for _, r := range rooms {
 		if !in[id.RoomID(r)] {
-			errs = append(errs, fmt.Errorf("room %s: %s has not joined it (or the room id is wrong); roomd does not accept invites, so accept the invite as %s", r, cli.UserID, cli.UserID))
+			errs = append(errs, fmt.Errorf("room %s: %s has not joined it, and has no invite from the configured user (or the room id is wrong); invite it from your account, or join it as %s", r, cli.UserID, cli.UserID))
 			continue
 		}
 		var enc event.EncryptionEventContent
