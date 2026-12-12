@@ -28,7 +28,8 @@ every config key; its "Development" section maps the packages.
   `evals/*.jsonl` are the real deployment: real characters, conversations,
   tokens and API keys, all git-ignored. Work from
   `deploy/roomd.example.yaml`, `deploy/roomd.env.example`,
-  `deploy/rules/rules.md` and `evals/examples.jsonl`. Leave
+  `deploy/rules/rules.md`, `deploy/rules/worker.md` and
+  `evals/examples.jsonl`. Leave
   `deploy/roomd.env` unread.
 - Everything committed uses generic names: the user is Alex, the
   characters Ada, Cleo, Bram, Dex and Eve, and hosts and models are

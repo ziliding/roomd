@@ -113,6 +113,9 @@ func stripReplyFallback(body string) string {
 	return body
 }
 
+// EscapeAttr escapes text as Msg does an attribute value.
+func EscapeAttr(text string) string { return attrEscaper.Replace(text) }
+
 // Escape escapes text as Msg does a message's text.
 func Escape(text string) string { return textEscaper.Replace(text) }
 

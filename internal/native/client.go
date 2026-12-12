@@ -38,9 +38,37 @@ func NewClient(baseURL, apiKey, model string) *Client {
 // Message is one chat message. Images are sent as image_url parts after
 // the text; they are never stored in the session history.
 type Message struct {
-	Role    string         `json:"role"` // system | user | assistant
-	Content string         `json:"content"`
-	Images  []hermes.Image `json:"-"`
+	Role       string         `json:"role"` // system | user | assistant | tool
+	Content    string         `json:"content"`
+	ToolCalls  []ToolCall     `json:"tool_calls,omitempty"`   // assistant
+	ToolCallID string         `json:"tool_call_id,omitempty"` // tool
+	Images     []hermes.Image `json:"-"`
+}
+
+// ToolCall is one function call the model asked for.
+type ToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"` // function
+	Function FunctionCall `json:"function"`
+}
+
+// FunctionCall names the function and carries its arguments as JSON text.
+type FunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// Tool is one function offered to the model.
+type Tool struct {
+	Type     string       `json:"type"` // function
+	Function ToolFunction `json:"function"`
+}
+
+// ToolFunction describes a function: its parameters are a JSON schema.
+type ToolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters"`
 }
 
 type contentPart struct {
@@ -77,6 +105,7 @@ func (m Message) MarshalJSON() ([]byte, error) {
 type chatRequest struct {
 	Model       string    `json:"model"`
 	Messages    []Message `json:"messages"`
+	Tools       []Tool    `json:"tools,omitempty"`
 	Temperature *float64  `json:"temperature,omitempty"`
 	MaxTokens   int       `json:"max_tokens,omitempty"`
 	Stream      bool      `json:"stream"`
@@ -85,7 +114,8 @@ type chatRequest struct {
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Content string `json:"content"`
+			Content   string     `json:"content"`
+			ToolCalls []ToolCall `json:"tool_calls"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -94,15 +124,16 @@ type chatResponse struct {
 // Answer is the model's reply to one call.
 type Answer struct {
 	Content      string // with any <think>…</think> block removed
+	ToolCalls    []ToolCall
 	FinishReason string // "length" means max_tokens cut it short
 }
 
 var thinkRe = regexp.MustCompile(`(?is)<think>.*?</think>`)
 
-// Chat sends msgs and returns the first choice. Any error means the call
-// produced nothing usable.
-func (c *Client) Chat(ctx context.Context, msgs []Message) (Answer, error) {
-	body, err := json.Marshal(chatRequest{Model: c.Model, Messages: msgs, Temperature: c.Temperature, MaxTokens: c.MaxTokens})
+// Chat sends msgs, offering tools (none: a plain chat call), and returns the
+// first choice. Any error means the call produced nothing usable.
+func (c *Client) Chat(ctx context.Context, msgs []Message, tools []Tool) (Answer, error) {
+	body, err := json.Marshal(chatRequest{Model: c.Model, Messages: msgs, Tools: tools, Temperature: c.Temperature, MaxTokens: c.MaxTokens})
 	if err != nil {
 		return Answer{}, err
 	}
@@ -133,7 +164,10 @@ func (c *Client) Chat(ctx context.Context, msgs []Message) (Answer, error) {
 		return Answer{}, errors.New("no choices in the response")
 	}
 	ch := cr.Choices[0]
-	return Answer{Content: strings.TrimSpace(thinkRe.ReplaceAllString(ch.Message.Content, "")), FinishReason: ch.FinishReason}, nil
+	return Answer{
+		Content:   strings.TrimSpace(thinkRe.ReplaceAllString(ch.Message.Content, "")),
+		ToolCalls: ch.Message.ToolCalls, FinishReason: ch.FinishReason,
+	}, nil
 }
 
 func truncate(s string, n int) string {

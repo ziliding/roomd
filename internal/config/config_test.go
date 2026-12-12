@@ -404,11 +404,61 @@ func TestNativeBackendRejects(t *testing.T) {
 		{"missing key", strings.Replace(nativeBot, "K_EVE", "K_NOPE", 1), "K_NOPE is not set"},
 		{"drop_to too big", nativeBot + "      history: { max_messages: 20, drop_to: 20 }\n", "drop_to < max_messages"},
 		{"temperature", nativeBot + "      temperature: 3\n", "temperature"},
-		{"unknown field", nativeBot + "      max_tool_rounds: 4\n", "max_tool_rounds"},
+		{"unknown field", nativeBot + "      tools: []\n", "tools"},
+		{"one tool round", nativeBot + "      max_tool_rounds: 1\n", "max_tool_rounds"},
+		{"undefined worker", nativeBot + "      workers: [general]\n", `"general" is not defined`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Parse([]byte(good+tt.yaml), env(withEve))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+const workersBlock = `workers:
+  general:
+    description: "Looks things up."
+    base_url: http://127.0.0.1:8642/p/worker
+    key_env: K_WORKER
+    instructions_file: rules/worker.md
+tasks:
+  poll_every: 2s
+`
+
+func TestWorkers(t *testing.T) {
+	e := map[string]string{"K_WORKER": "kw"}
+	for k, v := range withEve {
+		e[k] = v
+	}
+	c, err := Parse([]byte(good+nativeBot+"      workers: [general]\n"+workersBlock), env(e))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := c.Bots["eve"].Native
+	if n.MaxToolRounds != DefaultMaxToolRounds || n.MaxOpenTasks != DefaultMaxOpenTasks || len(n.Workers) != 1 {
+		t.Fatalf("native %+v", n)
+	}
+	wk := c.Workers["general"]
+	if wk.Name != "general" || wk.Type != WorkerHermes || wk.Key != "kw" || wk.Timeout != DefaultWorkerTimeout {
+		t.Fatalf("worker %+v", wk)
+	}
+	if c.Tasks != (Tasks{PollEvery: 2 * time.Second, ResultInlineChars: DefaultResultInlineChars, ResultMaxChars: DefaultResultMaxChars}) {
+		t.Fatalf("tasks %+v", c.Tasks)
+	}
+
+	bad := []struct{ name, yaml, wantErr string }{
+		{"bad name", strings.Replace(workersBlock, "  general:", "  General:", 1), "must match"},
+		{"bad type", strings.Replace(workersBlock, "    description", "    type: pi\n    description", 1), `type "pi"`},
+		{"no description", strings.Replace(workersBlock, "    description: \"Looks things up.\"\n", "", 1), "description is required"},
+		{"no key", strings.Replace(workersBlock, "K_WORKER", "K_NOPE", 1), "K_NOPE is not set"},
+		{"inline over max", workersBlock + "  result_inline_chars: 9000\n", "result_inline_chars <= result_max_chars"},
+	}
+	for _, tt := range bad {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(good+nativeBot+tt.yaml), env(e))
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
 			}

@@ -14,9 +14,18 @@ import (
 
 // Message is one request message as the fake server saw it.
 type Message struct {
-	Role    string
-	Content string   // the text, or the text parts joined by "\n"
-	Images  []string // image_url parts (data URLs), in order
+	Role       string
+	Content    string   // the text, or the text parts joined by "\n"
+	Images     []string // image_url parts (data URLs), in order
+	ToolCalls  []ToolCall
+	ToolCallID string
+}
+
+// ToolCall is one function call, in a reply or in a request's history.
+type ToolCall struct {
+	ID        string
+	Name      string
+	Arguments string // JSON text
 }
 
 // Request is one /chat/completions call.
@@ -25,13 +34,16 @@ type Request struct {
 	Messages    []Message
 	Temperature *float64
 	MaxTokens   int
-	Raw         []byte // the request body as sent
+	Tools       []string        // the offered function names, in order
+	ToolsRaw    json.RawMessage // the tools array as sent
+	Raw         []byte          // the request body as sent
 }
 
 // Reply is what the fake answers. Status other than 0 or 200 answers with
 // that HTTP status and Body.
 type Reply struct {
 	Content      string
+	ToolCalls    []ToolCall
 	FinishReason string // default "stop"
 	Status       int
 	Body         string
@@ -66,8 +78,19 @@ func (s *Server) Requests() []Request {
 }
 
 type wireMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	ToolCalls  []wireToolCall  `json:"tool_calls"`
+	ToolCallID string          `json:"tool_call_id"`
+}
+
+type wireToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
 }
 
 type wirePart struct {
@@ -85,37 +108,36 @@ func (s *Server) serve(w http.ResponseWriter, hr *http.Request) {
 	}
 	raw, _ := io.ReadAll(hr.Body)
 	var body struct {
-		Model       string        `json:"model"`
-		Messages    []wireMessage `json:"messages"`
-		Temperature *float64      `json:"temperature"`
-		MaxTokens   int           `json:"max_tokens"`
+		Model       string          `json:"model"`
+		Messages    []wireMessage   `json:"messages"`
+		Temperature *float64        `json:"temperature"`
+		MaxTokens   int             `json:"max_tokens"`
+		Tools       json.RawMessage `json:"tools"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	req := Request{Model: body.Model, Temperature: body.Temperature, MaxTokens: body.MaxTokens, Raw: raw}
+	req := Request{Model: body.Model, Temperature: body.Temperature, MaxTokens: body.MaxTokens, ToolsRaw: body.Tools, Raw: raw}
+	var tools []struct {
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if len(body.Tools) > 0 {
+		_ = json.Unmarshal(body.Tools, &tools)
+	}
+	for _, t := range tools {
+		req.Tools = append(req.Tools, t.Function.Name)
+	}
 	for _, m := range body.Messages {
-		msg := Message{Role: m.Role}
-		var text string
-		if json.Unmarshal(m.Content, &text) == nil {
-			msg.Content = text
-		} else {
-			var parts []wirePart
-			if err := json.Unmarshal(m.Content, &parts); err != nil {
-				http.Error(w, "content: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			for _, p := range parts {
-				switch {
-				case p.Type == "text" && msg.Content == "":
-					msg.Content = p.Text
-				case p.Type == "text":
-					msg.Content += "\n" + p.Text
-				case p.Type == "image_url" && p.ImageURL != nil:
-					msg.Images = append(msg.Images, p.ImageURL.URL)
-				}
-			}
+		msg := Message{Role: m.Role, ToolCallID: m.ToolCallID}
+		for _, c := range m.ToolCalls {
+			msg.ToolCalls = append(msg.ToolCalls, ToolCall{ID: c.ID, Name: c.Function.Name, Arguments: c.Function.Arguments})
+		}
+		if err := parseContent(m.Content, &msg); err != nil {
+			http.Error(w, "content: "+err.Error(), http.StatusBadRequest)
+			return
 		}
 		req.Messages = append(req.Messages, msg)
 	}
@@ -136,12 +158,46 @@ func (s *Server) serve(w http.ResponseWriter, hr *http.Request) {
 	if reply.FinishReason == "" {
 		reply.FinishReason = "stop"
 	}
+	message := map[string]any{"role": "assistant", "content": reply.Content}
+	if len(reply.ToolCalls) > 0 {
+		var calls []map[string]any
+		for _, c := range reply.ToolCalls {
+			calls = append(calls, map[string]any{"id": c.ID, "type": "function",
+				"function": map[string]any{"name": c.Name, "arguments": c.Arguments}})
+		}
+		message["tool_calls"] = calls
+		if reply.FinishReason == "stop" {
+			reply.FinishReason = "tool_calls"
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"choices": []map[string]any{{
-			"index":         0,
-			"message":       map[string]any{"role": "assistant", "content": reply.Content},
-			"finish_reason": reply.FinishReason,
-		}},
+		"choices": []map[string]any{{"index": 0, "message": message, "finish_reason": reply.FinishReason}},
 	})
+}
+
+// parseContent reads a message's content: absent or null (an assistant
+// message with tool calls only), a string, or text and image_url parts.
+func parseContent(raw json.RawMessage, msg *Message) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	if json.Unmarshal(raw, &msg.Content) == nil {
+		return nil
+	}
+	var parts []wirePart
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return err
+	}
+	for _, p := range parts {
+		switch {
+		case p.Type == "text" && msg.Content == "":
+			msg.Content = p.Text
+		case p.Type == "text":
+			msg.Content += "\n" + p.Text
+		case p.Type == "image_url" && p.ImageURL != nil:
+			msg.Images = append(msg.Images, p.ImageURL.URL)
+		}
+	}
+	return nil
 }

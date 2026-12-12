@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -79,6 +80,14 @@ type Native struct {
 	// is refused, and the orchestrator retries it with the images as notes.
 	Vision  bool          `yaml:"vision"`
 	History NativeHistory `yaml:"history"`
+	// Workers are the names (keys of the top-level workers block) this bot
+	// may delegate to. Empty: the bot gets no tools and only chats.
+	Workers []string `yaml:"workers"`
+	// MaxToolRounds is the most model calls one run makes, tool rounds
+	// included. MaxOpenTasks is the most tasks the bot may have running at
+	// once, across rooms and workers.
+	MaxToolRounds int `yaml:"max_tool_rounds"`
+	MaxOpenTasks  int `yaml:"max_open_tasks"`
 
 	Key     string `yaml:"-"` // resolved from KeyEnv
 	Persona string `yaml:"-"` // contents of PersonaFile, read by Load
@@ -90,6 +99,38 @@ type Native struct {
 type NativeHistory struct {
 	MaxMessages int `yaml:"max_messages"`
 	DropTo      int `yaml:"drop_to"`
+}
+
+// Worker is a helper that native bots hand work to: a Hermes profile with
+// tools and skills and no persona.
+type Worker struct {
+	Name string `yaml:"-"`    // map key, e.g. "general"
+	Type string `yaml:"type"` // hermes, the only type
+	// Description is what a bot's model reads to choose this worker: one
+	// line saying what it is for.
+	Description string `yaml:"description"`
+	BaseURL     string `yaml:"base_url"` // the Hermes profile, e.g. http://127.0.0.1:8642/p/worker
+	KeyEnv      string `yaml:"key_env"`
+	Model       string `yaml:"model"` // optional, as for a Hermes bot
+	// InstructionsFile is sent as the run's instructions (relative to the
+	// config file).
+	InstructionsFile string        `yaml:"instructions_file"`
+	Timeout          time.Duration `yaml:"timeout"` // then the run is stopped and the task fails
+
+	Key          string `yaml:"-"` // resolved from KeyEnv
+	Instructions string `yaml:"-"` // contents of InstructionsFile, read by Load
+}
+
+// WorkerHermes is the worker type that runs on a Hermes profile.
+const WorkerHermes = "hermes"
+
+// Tasks configures delegated tasks, for every worker.
+type Tasks struct {
+	PollEvery time.Duration `yaml:"poll_every"` // how often a running task's run is read
+	// ResultInlineChars is the most result text a task notice carries;
+	// ResultMaxChars the most get_delegate_result returns.
+	ResultInlineChars int `yaml:"result_inline_chars"`
+	ResultMaxChars    int `yaml:"result_max_chars"`
 }
 
 // Router configures the optional LLM turn router (phase 2). With Enabled
@@ -313,6 +354,17 @@ func (c *Config) RoomIDs() []string {
 	return ids
 }
 
+// RoomsOf returns the ids of the rooms bot is in, in config order.
+func (c *Config) RoomsOf(bot string) []string {
+	var ids []string
+	for _, r := range c.Rooms {
+		if slices.Contains(r.Bots, bot) {
+			ids = append(ids, r.ID)
+		}
+	}
+	return ids
+}
+
 // ListenerGroups maps each listener bot to the ids of the rooms it syncs,
 // in config order. roomd runs one /sync loop per key.
 func (c *Config) ListenerGroups() map[string][]string {
@@ -348,7 +400,10 @@ type Config struct {
 	Bots      map[string]*Bot `yaml:"bots"`
 	Router    Router          `yaml:"router"`
 	Memory    Memory          `yaml:"memory"`
-	CheckIn   CheckIn         `yaml:"check_in"`
+	// Workers are the helpers native bots delegate to, by name.
+	Workers map[string]*Worker `yaml:"workers"`
+	Tasks   Tasks              `yaml:"tasks"`
+	CheckIn CheckIn            `yaml:"check_in"`
 
 	GroupRules string `yaml:"-"` // contents of GroupRulesFile
 }
@@ -364,6 +419,13 @@ const (
 
 	DefaultNativeMaxMessages = 60
 	DefaultNativeDropTo      = 30
+	DefaultMaxToolRounds     = 4
+	DefaultMaxOpenTasks      = 3
+
+	DefaultWorkerTimeout     = 30 * time.Minute
+	DefaultTaskPollEvery     = 5 * time.Second
+	DefaultResultInlineChars = 4000
+	DefaultResultMaxChars    = 8000
 
 	DefaultMemoryBank        = "roomd-group"
 	DefaultRecallMaxTokens   = 400
@@ -381,7 +443,11 @@ const (
 	MinCheckInAfter = 10 * time.Minute
 )
 
-var botKeyRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,31}$`)
+var (
+	botKeyRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,31}$`)
+	// workerNameRe: the model writes worker names in tool calls.
+	workerNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+)
 
 // Load reads, defaults, resolves env secrets and validates the config at path.
 // Relative state_db / group_rules_file paths resolve against the config's directory.
@@ -430,6 +496,20 @@ func Load(path string) (*Config, error) {
 			errs = append(errs, fmt.Errorf("bots.%s.native.persona_file %s is empty", key, n.PersonaFile))
 		}
 	}
+	for _, name := range cfg.WorkerNames() {
+		wk := cfg.Workers[name]
+		if !filepath.IsAbs(wk.InstructionsFile) {
+			wk.InstructionsFile = filepath.Join(dir, wk.InstructionsFile)
+		}
+		raw, err := os.ReadFile(wk.InstructionsFile)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("workers.%s.instructions_file: %w", name, err))
+			continue
+		}
+		if wk.Instructions = strings.TrimSpace(string(raw)); wk.Instructions == "" {
+			errs = append(errs, fmt.Errorf("workers.%s.instructions_file %s is empty", name, wk.InstructionsFile))
+		}
+	}
 	for _, r := range cfg.Rooms {
 		if r.RulesFile == "" {
 			r.Rules = cfg.GroupRules
@@ -458,7 +538,7 @@ func isHTTPURL(s string) bool {
 }
 
 // validate checks a native block; n is nil when the block is missing.
-func (n *Native) validate(where string, lookupEnv func(string) (string, bool), fail func(string, ...any)) {
+func (n *Native) validate(where string, workers map[string]*Worker, lookupEnv func(string) (string, bool), fail func(string, ...any)) {
 	if n == nil {
 		fail("%s is required with backend native", where)
 		return
@@ -480,6 +560,22 @@ func (n *Native) validate(where string, lookupEnv func(string) (string, bool), f
 	}
 	if h := n.History; h.MaxMessages < 2 || h.DropTo < 1 || h.DropTo >= h.MaxMessages {
 		fail("%s.history: need 1 <= drop_to < max_messages (got drop_to %d, max_messages %d)", where, h.DropTo, h.MaxMessages)
+	}
+	if n.MaxToolRounds < 2 {
+		fail("%s.max_tool_rounds must be at least 2 (a tool call and the reply after it)", where)
+	}
+	if n.MaxOpenTasks < 1 {
+		fail("%s.max_open_tasks must be at least 1", where)
+	}
+	seen := map[string]bool{}
+	for _, name := range n.Workers {
+		if seen[name] {
+			fail("%s.workers lists %q twice", where, name)
+		}
+		seen[name] = true
+		if _, ok := workers[name]; !ok {
+			fail("%s.workers: %q is not defined under workers", where, name)
+		}
 	}
 	n.Key = resolveEnv(lookupEnv, n.KeyEnv, where+".key_env", fail)
 }
@@ -545,7 +641,33 @@ func (c *Config) applyDefaults() {
 			if n.History.DropTo == 0 {
 				n.History.DropTo = DefaultNativeDropTo
 			}
+			if n.MaxToolRounds == 0 {
+				n.MaxToolRounds = DefaultMaxToolRounds
+			}
+			if n.MaxOpenTasks == 0 {
+				n.MaxOpenTasks = DefaultMaxOpenTasks
+			}
 		}
+	}
+	for _, wk := range c.Workers {
+		if wk == nil {
+			continue
+		}
+		if wk.Type == "" {
+			wk.Type = WorkerHermes
+		}
+		if wk.Timeout == 0 {
+			wk.Timeout = DefaultWorkerTimeout
+		}
+	}
+	if c.Tasks.PollEvery == 0 {
+		c.Tasks.PollEvery = DefaultTaskPollEvery
+	}
+	if c.Tasks.ResultInlineChars == 0 {
+		c.Tasks.ResultInlineChars = DefaultResultInlineChars
+	}
+	if c.Tasks.ResultMaxChars == 0 {
+		c.Tasks.ResultMaxChars = DefaultResultMaxChars
 	}
 	for _, r := range c.Rooms {
 		if r == nil {
@@ -761,11 +883,12 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 			if b.Hermes != (Hermes{}) {
 				fail("bots.%s: backend native takes a native block, not a hermes block", key)
 			}
-			b.Native.validate("bots."+key+".native", lookupEnv, fail)
+			b.Native.validate("bots."+key+".native", c.Workers, lookupEnv, fail)
 		default:
 			fail("bots.%s.backend %q must be hermes or native", key, b.Backend)
 		}
 	}
+	c.validateWorkers(lookupEnv, fail)
 	c.validateRooms(fail)
 	c.validateCheckIn(fail)
 	if c.Router.Enabled {
@@ -867,6 +990,54 @@ func (ci CheckIn) resolve(where string, fail func(string, ...any)) CheckInConfig
 	}
 	out.Schedule = checkin.Schedule{After: after, Jitter: jitter, Quiet: quiet, Loc: loc}
 	return out
+}
+
+// WorkerNames returns the worker names, sorted.
+func (c *Config) WorkerNames() []string {
+	names := make([]string, 0, len(c.Workers))
+	for n := range c.Workers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (c *Config) validateWorkers(lookupEnv func(string) (string, bool), fail func(string, ...any)) {
+	for _, name := range c.WorkerNames() {
+		wk := c.Workers[name]
+		where := "workers." + name
+		if wk == nil {
+			fail("%s is empty", where)
+			continue
+		}
+		wk.Name = name
+		if !workerNameRe.MatchString(name) {
+			fail("worker name %q must match %s (the model writes it in tool calls)", name, workerNameRe)
+		}
+		if wk.Type != WorkerHermes {
+			fail("%s.type %q must be %s", where, wk.Type, WorkerHermes)
+		}
+		if strings.TrimSpace(wk.Description) == "" {
+			fail("%s.description is required (the model reads it to choose a worker)", where)
+		}
+		if !isHTTPURL(wk.BaseURL) {
+			fail("%s.base_url must be an http(s) URL", where)
+		}
+		if strings.TrimSpace(wk.InstructionsFile) == "" {
+			fail("%s.instructions_file is required", where)
+		}
+		if wk.Timeout < 0 {
+			fail("%s.timeout must be positive", where)
+		}
+		wk.Key = resolveEnv(lookupEnv, wk.KeyEnv, where+".key_env", fail)
+	}
+	t := c.Tasks
+	if t.PollEvery < 0 {
+		fail("tasks.poll_every must be positive")
+	}
+	if t.ResultInlineChars < 1 || t.ResultMaxChars < t.ResultInlineChars {
+		fail("tasks: need 1 <= result_inline_chars <= result_max_chars (got %d and %d)", t.ResultInlineChars, t.ResultMaxChars)
+	}
 }
 
 // Duration is a time.Duration ("20s", "1m30s") that also accepts a bare 0,
