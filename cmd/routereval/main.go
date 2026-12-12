@@ -208,7 +208,9 @@ func run(ctx context.Context, args []string, stdout io.Writer, getenv func(strin
 			return ctx.Err()
 		}
 	}
-	report(stdout, c, all)
+	if err := report(stdout, c, all); err != nil {
+		return err
+	}
 	if c.out != "" {
 		var b bytes.Buffer
 		for _, r := range all {
@@ -449,7 +451,7 @@ func complete(ctx context.Context, c config, hc *http.Client, model, system, inp
 
 // report prints one row per model: accuracy per field, then latency,
 // tokens and cost.
-func report(w io.Writer, c config, all []Result) {
+func report(w io.Writer, c config, all []Result) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
 	fmt.Fprint(tw, "model\t")
 	for _, f := range fields {
@@ -477,7 +479,9 @@ func report(w io.Writer, c config, all []Result) {
 		}
 		fmt.Fprintln(tw)
 	}
-	tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
 	fmt.Fprintln(w)
 
 	tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
@@ -517,7 +521,9 @@ func report(w io.Writer, c config, all []Result) {
 		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t\n", m, errs, pct(lat, 50), pct(lat, 95),
 			per(prompt, withUsage), per(completion, withUsage), per(reasoning, withUsage), per(chars, len(rs)), cost, perK)
 	}
-	tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
 	fmt.Fprintln(w, "\nCost counts completion tokens (reasoning included) at the output price and ignores cached-input discounts.")
 
 	for _, m := range c.models {
@@ -527,7 +533,7 @@ func report(w io.Writer, c config, all []Result) {
 			}
 			if !c.verbose {
 				fmt.Fprintln(w, "\nrun with -v to list the wrong answers")
-				return
+				return nil
 			}
 			why := strings.Join(r.Wrong, "; ")
 			if r.Error != "" {
@@ -536,6 +542,7 @@ func report(w io.Writer, c config, all []Result) {
 			fmt.Fprintf(w, "WRONG %s %s: %s\n", m, r.Case, why)
 		}
 	}
+	return nil
 }
 
 func byModel(all []Result, model string) []Result {

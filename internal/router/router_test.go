@@ -316,7 +316,9 @@ func TestRequestShape(t *testing.T) {
 
 	// json_mode off: no response_format at all.
 	r.o.JSONMode = false
-	r.Plan(context.Background(), turns.State{}, turns.Trigger{RoomID: room, FromUser: true, Body: "hi"})
+	if _, err := r.Plan(context.Background(), turns.State{}, turns.Trigger{RoomID: room, FromUser: true, Body: "hi"}); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(string(s.lastBody.Load().([]byte)), "response_format") {
 		t.Error("response_format sent with json_mode off")
 	}
@@ -335,7 +337,9 @@ func TestCallLog(t *testing.T) {
 		BaseURL: srv.URL + "/v1", APIKey: "rk", Model: "flash", Window: 5,
 		Transcript: entries(), Roster: testRoster, MaxBotTurns: 2, Fallback: &recordingFallback{}, CallLog: &buf,
 	})
-	r.Plan(context.Background(), turns.State{}, turns.Trigger{RoomID: room, FromUser: true, Body: "hi"})
+	if _, err := r.Plan(context.Background(), turns.State{}, turns.Trigger{RoomID: room, FromUser: true, Body: "hi"}); err != nil {
+		t.Fatal(err)
+	}
 	var rec CallRecord
 	if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
 		t.Fatalf("log line %q: %v", buf.String(), err)

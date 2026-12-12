@@ -6,8 +6,8 @@ every config key; its "Development" section maps the packages.
 
 ## Working on the code
 
-- `mise run test` (`go vet ./... && go test -race ./...`) is the check. A
-  change is done when it is green.
+- `mise run test` (golangci-lint with `.golangci.yml`, `go vet`, race
+  tests) is the check. A change is done when it is green.
 - roomd builds as pure Go: SQLite is `modernc.org/sqlite`, and new
   dependencies are pure Go too.
 - Tests fake the outside world with in-process HTTP servers, as

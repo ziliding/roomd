@@ -91,8 +91,12 @@ func TestSendNoticeIsTaggedAndEchoIsMarkedControl(t *testing.T) {
 
 	// An ordinary bot message is not control.
 	plain := &event.Event{Type: event.EventMessage, RoomID: "!r:z", ID: "$m", Sender: "@ada:z"}
-	json.Unmarshal([]byte(`{"msgtype":"m.notice","body":"hi"}`), &plain.Content)
-	plain.Content.ParseRaw(plain.Type)
+	if err := json.Unmarshal([]byte(`{"msgtype":"m.notice","body":"hi"}`), &plain.Content); err != nil {
+		t.Fatal(err)
+	}
+	if err := plain.Content.ParseRaw(plain.Type); err != nil {
+		t.Fatal(err)
+	}
 	if m, ok := toMessage(plain); !ok || m.Control {
 		t.Fatalf("plain notice = %+v ok=%v", m, ok)
 	}
@@ -261,7 +265,9 @@ func TestToReaction(t *testing.T) {
 		if err := json.Unmarshal([]byte(content), &evt.Content); err != nil {
 			t.Fatal(err)
 		}
-		evt.Content.ParseRaw(evt.Type)
+		if err := evt.Content.ParseRaw(evt.Type); err != nil {
+			t.Fatal(err)
+		}
 		return evt
 	}
 	m, ok := toReaction(parse(`{"m.relates_to":{"rel_type":"m.annotation","event_id":"$b1","key":"⏩"}}`))

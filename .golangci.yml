@@ -1,0 +1,27 @@
+version: "2"
+
+linters:
+  settings:
+    errcheck:
+      # Errors these calls return carry no information roomd acts on:
+      # closing a reader or a finished query, rolling back a transaction
+      # that may already be committed, and writes to a test server's
+      # response or to stdout.
+      exclude-functions:
+        - (io.Closer).Close
+        - (io.ReadCloser).Close
+        - (*os.File).Close
+        - (*database/sql.DB).Close
+        - (*database/sql.Rows).Close
+        - (*database/sql.Tx).Rollback
+        - (*github.com/ziliding/hermes-roomd/internal/transcript.Store).Close
+        - (net/http.ResponseWriter).Write
+        - (*encoding/json.Encoder).Encode
+        - io.WriteString
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+
+formatters:
+  enable:
+    - gofmt

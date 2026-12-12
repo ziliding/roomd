@@ -1,9 +1,10 @@
 [tools]
 go = "1.27"
+golangci-lint = "2.15"
 
 [tasks.test]
-description = "Vet and run all tests with the race detector"
-run = "go vet ./... && go test -race ./..."
+description = "Lint, vet and run all tests with the race detector"
+run = "golangci-lint run && go vet ./... && go test -race ./..."
 
 [tasks.build]
 description = "Build roomd for this machine into dist/"

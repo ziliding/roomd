@@ -336,10 +336,14 @@ func TestGroupWords(t *testing.T) {
 // router.log_file resolves against the config file's folder.
 func TestRouterLogFileIsRelativeToConfig(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "rules.md"), []byte("rules"), 0o600)
+	if err := os.WriteFile(filepath.Join(dir, "rules.md"), []byte("rules"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	y := good + "group_rules_file: rules.md\nrouter: { enabled: true, base_url: http://x/v1, model: m, key_env: RK, log_file: calls.jsonl }\n"
 	path := filepath.Join(dir, "roomd.yaml")
-	os.WriteFile(path, []byte(y), 0o600)
+	if err := os.WriteFile(path, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for k, v := range allEnv {
 		t.Setenv(k, v)
 	}

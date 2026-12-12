@@ -754,7 +754,7 @@ func (o *Orchestrator) turns(ctx context.Context, w *worker, epoch int64, req ma
 			return taken
 		}
 		busy := w.busyBots()
-		pending :=slices.DeleteFunc(slices.Clone(owed), func(b string) bool { return slices.Contains(busy, b) })
+		pending := slices.DeleteFunc(slices.Clone(owed), func(b string) bool { return slices.Contains(busy, b) })
 		next, continuation := "", len(pending) == 0
 		switch {
 		case !continuation:

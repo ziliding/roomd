@@ -460,7 +460,7 @@ Do this once, before the first message in a group room.
 From the Mac, with [mise](https://mise.jdx.dev):
 
 ```bash
-mise run test                    # go vet + race tests
+mise run test                    # golangci-lint + go vet + race tests
 mise run deploy                  # test, validate deploy/roomd.yaml, cross-build, upload, restart
 mise run deploy -- --no-restart  # upload only
 mise run logs                    # follow the service log
@@ -516,7 +516,7 @@ the facts extracted from it.
 ## Development
 
 ```bash
-go vet ./... && go test -race ./...
+mise run test   # golangci-lint run && go vet ./... && go test -race ./...
 ```
 
 Requires Go ≥ 1.26 and builds as pure Go (no cgo, no libolm).

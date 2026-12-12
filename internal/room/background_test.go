@@ -97,7 +97,7 @@ func startBusyAda(t *testing.T, h *harness) string {
 func TestQuickRunStaysSynchronous(t *testing.T) {
 	h := newHarnessWith(t, harnessOpts{maxTurns: 0, backgroundAfter: time.Second}, func(bot string, n int) string { return "hi from " + bot })
 	h.runOne("Ada, hello")
-	posts, notices, _, typing, _ := h.snap()
+	posts, notices, _, _, _ := h.snap()
 	if !slices.Equal(posts, []string{"ada: hi from ada"}) {
 		t.Fatalf("posts %v (a quick reply is a plain message, not a reply)", posts)
 	}
@@ -105,7 +105,7 @@ func TestQuickRunStaysSynchronous(t *testing.T) {
 		t.Fatalf("notices %v", notices)
 	}
 	waitFor(t, func() bool { _, _, _, ty, _ := h.snap(); return len(ty) == 2 })
-	if _, _, _, typing, _ = h.snap(); !slices.Equal(typing, []string{"ada: on", "ada: off"}) {
+	if _, _, _, typing, _ := h.snap(); !slices.Equal(typing, []string{"ada: on", "ada: off"}) {
 		t.Fatalf("typing %v", typing)
 	}
 	if busy := h.o.rooms[roomID].busyBots(); len(busy) != 0 {
@@ -370,7 +370,10 @@ func TestBusyIsPerRoom(t *testing.T) {
 		t.Fatalf("room B busy %v", b)
 	}
 	close(release)
-	waitFor(t, func() bool { p, _, _, _, _ := h.snap(); return slices.ContainsFunc(p, func(s string) bool { return strings.HasPrefix(s, "ada: drawn: a cat ↩ ") }) })
+	waitFor(t, func() bool {
+		p, _, _, _, _ := h.snap()
+		return slices.ContainsFunc(p, func(s string) bool { return strings.HasPrefix(s, "ada: drawn: a cat ↩ ") })
+	})
 }
 
 func TestShutdownWithRunInFlightDoesNotHang(t *testing.T) {
