@@ -11,9 +11,9 @@ description = "Build roomd for this machine into dist/"
 run = "go build -trimpath -o dist/roomd ./cmd/roomd"
 
 [tasks.deploy]
-description = "Test, build for the homelab, upload binary + rules + unit, restart (ROOMD_HOST, --no-restart)"
+description = "Test, build for the homelab, upload binary + config + rules + personas + unit, restart (ROOMD_HOST, --no-restart)"
 depends = ["test"]
-run = "scripts/deploy.sh"
+run = "deploy/deploy.sh"
 
 [tasks.logs]
 description = "Follow roomd's log on the homelab"

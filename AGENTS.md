@@ -23,11 +23,16 @@ every config key; its "Development" section maps the packages.
 
 ## Private data
 
-- `deploy/roomd.yaml`, `deploy/roomd.env`, `roomd.db*`, `deploy/data/` and
-  `evals/*.jsonl` are the real deployment: real conversations, tokens and
-  API keys, all git-ignored. Work from `deploy/roomd.example.yaml`,
-  `deploy/roomd.env.example` and `evals/examples.jsonl`. Leave
+- `deploy/roomd.yaml`, `deploy/roomd.env`, `deploy/personas/`, per-room
+  files in `deploy/rules/`, `roomd.db*`, `deploy/data/` and
+  `evals/*.jsonl` are the real deployment: real characters, conversations,
+  tokens and API keys, all git-ignored. Work from
+  `deploy/roomd.example.yaml`, `deploy/roomd.env.example`,
+  `deploy/rules/rules.md` and `evals/examples.jsonl`. Leave
   `deploy/roomd.env` unread.
+- Everything committed uses generic names: the user is Alex, the
+  characters Ada, Cleo, Bram, Dex and Eve, and hosts and models are
+  placeholders.
 - Secrets reach roomd only through environment variables named by the
   config's `*_env` keys.
 - `mise run deploy` restarts the bots on the homelab. Run it when the user

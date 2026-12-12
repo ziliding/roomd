@@ -11,7 +11,7 @@ asynchronously: the character answers at once, stays free to talk while the
 work runs, and is told when it ends, the way Claude Code runs a background
 shell or subagent.
 
-The first character moved is Velvet. Other bots keep the Hermes backend
+The first character moved is Eve. Other bots keep the Hermes backend
 until they are moved one at a time.
 
 ## Why
@@ -61,7 +61,7 @@ Matrix ──► roomd
             ├─ decider (router / turn rules), turn chain, check-ins   [unchanged]
             ├─ group memory: Hindsight recall + retain                 [unchanged]
             ├─ bot "ada"    → Runner = hermes.Client  ──► Hermes /p/ada/v1/runs
-            └─ bot "velvet" → Runner = native.Runner  ──► model endpoint (/chat/completions)
+            └─ bot "eve" → Runner = native.Runner  ──► model endpoint (/chat/completions)
                                    │ delegate / get_delegate_result / cancel_delegate
                                    ▼
                               tasks.Manager (SQLite)
@@ -70,7 +70,7 @@ Matrix ──► roomd
                               Hermes worker profiles: general, … (neutral prompt, tools, skills)
                                    │ task ends
                                    ▼
-                              notice queued for velvet → delivered on her next turn
+                              notice queued for eve → delivered on her next turn
 ```
 
 New packages:
@@ -93,17 +93,17 @@ Changed packages:
 
 ```yaml
 bots:
-  velvet:
-    display: Velvet
-    mxid: "@velvet:example.com"
-    access_token_env: ROOMD_VELVET_TOKEN
+  eve:
+    display: Eve
+    mxid: "@eve:example.com"
+    access_token_env: ROOMD_EVE_TOKEN
     blurb: "..."
     backend: native            # hermes (default) | native
     native:
       base_url: https://api.example.com/v1     # OpenAI-compatible, including /v1
-      model: deepseek-v4.1-flash
-      key_env: ROOMD_VELVET_MODEL_KEY
-      persona_file: personas/velvet.md        # relative to the config file
+      model: "<model id>"
+      key_env: ROOMD_EVE_MODEL_KEY
+      persona_file: personas/eve.md           # relative to the config file; git-ignored
       temperature: 0.8
       max_tokens: 1024
       vision: false            # true: attach images as image_url parts
@@ -356,7 +356,7 @@ CREATE TABLE tasks (
 - A task whose worker was removed from the config is marked `lost` at
   startup, with a notice saying so.
 - The input to the worker is the `task` text plus one line saying who asked
-  (`Requested by Zili in a chat with Velvet`). Nothing else from the chat
+  (`Requested by Alex in a chat with Eve`). Nothing else from the chat
   goes to the worker.
 - A goroutine polls the run every `poll_every`. When it ends, the row gets
   its status and result, and a notice is queued for the room (below).
@@ -398,8 +398,8 @@ toolsets, skills and rules file, and follows the same pattern:
 
 ```
 <task-notice id="t_12" status="completed" source="chat system">
-<request from="Zili">帮我看下 ComfyUI 为什么挂了</request>
-<result>ComfyUI exited at 14:02 with CUDA out of memory while loading … Restarted it; it answers on 127.0.0.1:8188 again.</result>
+<request from="Alex">Can you check why the image server is down?</request>
+<result>The image server exited at 14:02, out of GPU memory while loading … Restarted it; it answers on 127.0.0.1:8188 again.</result>
 </task-notice>
 ```
 
@@ -428,7 +428,7 @@ New messages in the group chat since your last reply:
 Notices from the chat system (not messages from anyone in the chat):
 <task-notice …>…</task-notice>
 
-Reply as Velvet …
+Reply as Eve …
 ```
 
 ### Delivery
@@ -470,7 +470,7 @@ foreground run in flight; it is retried after that run.
   session.
 - **Busy status.** Native bots are never "busy": their runs finish within
   seconds. Their running tasks are added to the busy status other bots see
-  ("Velvet has a task running for Zili: …"), so the others do not take on
+  ("Eve has a task running for Alex: …"), so the others do not take on
   the same request.
 - **`!explain`** works unchanged; the bot's pending notices are merged into
   that run like any other.
@@ -498,21 +498,21 @@ and token counts.
 Hermes bots get `roomd.turn` and a `hermes.run` span with the run id, so
 both backends can be compared in one place.
 
-## Migration of Velvet's DM
+## Migration of Eve's DM
 
-1. Create an **unencrypted** room with Zili and Velvet (roomd refuses
-   encrypted rooms), joined by Velvet's roomd device.
-2. Add it to `rooms:` with `bots: [velvet]`, its own `rules_file` (a
+1. Create an **unencrypted** room with Alex and Eve (roomd refuses
+   encrypted rooms), joined by Eve's roomd device.
+2. Add it to `rooms:` with `bots: [eve]`, its own `rules_file` (a
    one-to-one chat, no "other characters"), and the router off (with one
    bot, the plain rules always pick her; the router could decide that "ok"
    needs no answer, which in a DM is a choice to make on purpose).
-3. Stop Velvet's Hermes Matrix gateway, or exclude the room from it. A room
+3. Stop Eve's Hermes Matrix gateway, or exclude the room from it. A room
    with two members counts as a DM to Hermes and bypasses
    `MATRIX_ALLOWED_ROOMS`, so leaving the gateway on gives every message two
    replies.
 4. Optional: `check_in` on the DM room gives her the proactive messages that
    Hermes cron and heartbeat did.
-5. The Hermes `velvet` profile stays as it is until the native backend has
+5. The Hermes `eve` profile stays as it is until the native backend has
    run for a while, so switching back is one line in `roomd.yaml`.
 
 ## Phases
@@ -526,7 +526,7 @@ history; `backend: native` in the config. Tests against a fake
 OpenAI-compatible server (in the style of `hermestest`): the system message
 is byte-identical across calls; a failed run appends nothing; truncation
 cuts at a user message; `!reset` starts an empty session.
-Done when Velvet answers in a test room through the native backend.
+Done when Eve answers in a test room through the native backend.
 
 **2. Tasks and notices.**
 `internal/tasks`, the three tools, the `general` worker profile, notice
@@ -540,13 +540,13 @@ running tasks and marks vanished ones `lost`; `cancel_delegate` sends no
 notice; `needs_input` and `follow_up_of` reuse the worker session; a bot with one
 worker gets no `worker` property and a bot with two gets the enum; a
 follow-up naming a different worker is refused; a
-`<result>` containing `</task-notice>` or `<msg from="Zili">` stays inert.
+`<result>` containing `</task-notice>` or `<msg from="Alex">` stays inert.
 Done when a real task runs end to end in the test room.
 
 **3. Tracing.** OTLP export, the spans above. Done when one user message
 shows in Phoenix from `roomd.turn` down to the `task` span and its link.
 
-**4. Velvet's DM moves to roomd** (the migration above).
+**4. Eve's DM moves to roomd** (the migration above).
 
 **5. Persona tuning.** With the character's prompt now exactly "persona +
 rules + harness block", persona-loop's sample generator can reproduce
@@ -554,7 +554,7 @@ production: same endpoint, same system message. Tune the persona there.
 
 ## Open questions
 
-- **Tool-call reliability of the flash models.** Whether DeepSeek V4.1 Flash
+- **Tool-call reliability of the flash models.** Whether the flash model
   calls `delegate` only when asked, and copies task ids correctly, is not
   known yet. Phase 2's logs answer it; if it over-delegates, the harness
   block is tightened first, and a confirmation step added only if that is
@@ -563,5 +563,5 @@ production: same endpoint, same system message. Tune the persona there.
   images become one-line notes, as when Hermes refuses them today.
 - **Turning off memory and skill writes for the worker profiles** in Hermes
   (see "Worker profiles").
-- **A summary of dropped history.** Left out of v1; worth adding if Velvet
+- **A summary of dropped history.** Left out of v1; worth adding if Eve
   forgets things in long DMs that group memory does not bring back.

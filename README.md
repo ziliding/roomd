@@ -219,6 +219,29 @@ State lives in SQLite (`state_db`): the transcript, a per-bot cursor (the
 last message already delivered to that bot) and the session generations.
 After a failed call the cursor stays put, so the same delta is offered again.
 
+### Native bots
+
+A bot with `backend: native` has no Hermes profile. roomd calls its model
+on an OpenAI-compatible endpoint and keeps its session history itself, in
+`state_db`. The orchestrator drives it like any other bot: same turns,
+delta, memory block and commands.
+
+- **System message:** the persona file, a blank line, then the room's rules
+  for that bot. It is the same on every call, so the endpoint's prompt cache
+  stays warm.
+- **History:** each completed turn stores the bot's input and its reply. A
+  failed or stopped turn stores nothing, and its input is sent again next
+  time. At `history.max_messages` the oldest messages are dropped down to
+  `history.drop_to` in one step, starting at an input. `!reset` starts a new,
+  empty session. Sessions idle for 30 days are deleted at startup.
+- **Images:** with `vision: true` they go to the model and are stored as a
+  one-line note each; with `vision: false` the turn is retried with the
+  images as notes, as when a Hermes profile refuses them.
+- **No steering:** a turn is one model call, so a message sent during it
+  reaches the bot on its next turn.
+- **No tools yet.** Delegating work to tool-using workers is planned in
+  [docs/design/native-backend.md](docs/design/native-backend.md).
+
 ### Commands
 
 Only the user can run commands. They are never shown to the bots. `!` is
@@ -283,8 +306,7 @@ writes it.** The bots never write to it, and it is separate from each
 profile's own memory.
 
 - **Recall:** at most once per user message, roomd queries the bank with the
-  recent messages since the last `!reset` (right after one there is nothing
-  to query with, so the chat you just reset isn't pulled back in). Results above `recall.min_score` go into the bot's user
+  recent messages. Results above `recall.min_score` go into the bot's user
   message, never the system prompt, as a
   `<memory source="past group chats">` block that the rules tell the bots to
   treat as possibly wrong. Each memory reaches a session at most once. Any
@@ -320,6 +342,9 @@ deploy/roomd.yaml           your config (git-ignored)
 deploy/roomd.env.example    secrets template (committed)
 deploy/roomd.env            your secrets (git-ignored)
 deploy/rules/               group rules; {{name}} {{user}} {{others}} are filled in per bot
+                            (only rules.md, the default, is committed; per-room rules files are git-ignored)
+deploy/personas/            persona files of native bots (git-ignored)
+deploy/deploy.sh            builds and installs roomd on the homelab (mise run deploy)
 deploy/roomd.service        systemd user unit
 ```
 
@@ -331,9 +356,8 @@ deploy/roomd.service        systemd user unit
   - `homeserver`, `user`, `user_display`;
   - `rooms`;
   - `max_bot_turns` (bot-to-bot replies after the owed ones), `max_delta_lines`;
-  - `group_words`: words that address every bot at once (default: 你们, 大家,
-    各位, everyone, everybody, all of you, you all, y'all, you guys; `[]`
-    turns it off);
+  - `group_words`: words that address every bot at once (default: everyone,
+    everybody, all of you, you all, y'all, you guys; `[]` turns it off);
   - `msgtype` (`m.text` or `m.notice`);
   - `state_db`, `group_rules_file`;
   - `hermes_timeout` (the most a run may take), `background_after` (when a
@@ -347,6 +371,11 @@ deploy/roomd.service        systemd user unit
   - `hermes.base_url`: e.g. `http://127.0.0.1:8642/p/ada`; the URL, not
     `model`, selects the profile;
   - `hermes.key_env`: that profile's `API_SERVER_KEY`;
+  - `backend`: `hermes` (default) or `native` (see
+    [Native bots](#native-bots));
+  - `native.*` for a native bot: `base_url` (including `/v1`), `model`,
+    `key_env`, `persona_file`, `temperature`, `max_tokens`, `vision`,
+    `history.max_messages`, `history.drop_to`;
   - `blurb`.
 - **`router`:** `enabled`, `base_url` (including `/v1`), `model`, `key_env`,
   `timeout`, `window`, `json_mode`, `log_file`.
@@ -405,7 +434,7 @@ rooms:
 
 roomd refuses to start on:
 
-- unknown keys, missing env vars or rules files;
+- unknown keys, missing env vars, rules files or persona files;
 - duplicate display names or room ids, or a room alias instead of a room id;
 - a listener outside its room's cast;
 - a token that belongs to another user (`whoami`);
@@ -466,14 +495,15 @@ mise run deploy -- --no-restart  # upload only
 mise run logs                    # follow the service log
 ```
 
-What `scripts/deploy.sh` does:
+What `deploy/deploy.sh` does:
 
 - **Builds:** cross-builds for the homelab's CPU.
 - **Shows changes:** diffs `roomd.yaml` against the homelab's copy, and
   compares the variable names (never the values) in `roomd.env`.
 - **Uploads:**
   - the binary to `~/.local/bin/roomd`, swapped in atomically;
-  - `roomd.yaml`, `roomd.env` and `rules/` to `~/.config/roomd/`;
+  - `roomd.yaml`, `roomd.env`, `rules/` and `personas/` to
+    `~/.config/roomd/`;
   - the unit to `~/.config/systemd/user/`.
 - **Restarts:** restarts roomd. If roomd doesn't come back up, it prints the
   last log lines and exits non-zero.
@@ -536,6 +566,7 @@ internal/commands     !reset, !explain and !continue parsing
 internal/checkin      check-in schedule: quiet hours, jitter, the opener's instruction
 internal/media        inline images and MEDIA: tags out of replies; long-text splitting
 internal/hermes       Runs API client (start, poll, steer, stop); hermestest is a fake server
+internal/native       backend native: model client, system message, session history; nativetest is a fake endpoint
 internal/hindsight    Hindsight HTTP client (recall, retain, banks)
 internal/memory       recall block and once-per-conversation retain
 internal/room         the orchestrator: one worker per room, the turn chain, background runs, check-ins

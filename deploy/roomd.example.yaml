@@ -68,6 +68,26 @@ bots:
       base_url: http://127.0.0.1:8642/p/dex
       key_env: ROOMD_DEX_API_KEY
     blurb: "One-line character description"
+  # A bot with backend: native has no Hermes profile: roomd calls its model
+  # directly, with the persona file, then the room's rules, as the system
+  # message, and keeps its session history in state_db.
+  # eve:
+  #   display: Eve
+  #   mxid: "@eve:example.com"
+  #   access_token_env: ROOMD_EVE_TOKEN
+  #   backend: native                            # hermes (default) | native
+  #   native:
+  #     base_url: https://api.example.com/v1     # OpenAI-compatible, including /v1
+  #     model: "<model id>"
+  #     key_env: ROOMD_EVE_MODEL_KEY
+  #     persona_file: personas/eve.md            # relative to this file; git-ignored, deploy copies it
+  #     # temperature: 0.8                       # omitted from the request when unset
+  #     # max_tokens: 1024                       # omitted when unset; a reply cut here is posted as partial
+  #     # vision: false                          # true: images go to the model; false: they become notes
+  #     # history:                               # at max_messages, drop the oldest down to drop_to
+  #     #   max_messages: 60
+  #     #   drop_to: 30
+  #   blurb: "One-line character description"
 
 # LLM turn router (optional). With enabled: false, or with this
 # block left out, roomd uses the deterministic turn rules only.

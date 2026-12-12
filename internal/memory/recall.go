@@ -265,14 +265,18 @@ func (r *Recall) cacheKey(recent []transcript.Entry) int64 {
 // Memory text is escaped like message text, so it cannot open or close a tag.
 func FormatBlock(user string, results []hindsight.RecallResult) string {
 	var b strings.Builder
-	b.WriteString("Recollections from past group chats. They may be wrong or out of date, and " + user + "'s own words in this chat always win:\n")
+	b.WriteString("Recollections from past group chats. They may be wrong or out of date, and ")
+	b.WriteString(user)
+	b.WriteString("'s own words in this chat always win:\n")
 	b.WriteString(`<memory source="past group chats">` + "\n")
 	for _, res := range results {
 		line := strings.Join(strings.Fields(res.Text), " ")
 		if d := dateOf(res); d != "" {
 			line += " (" + d + ")"
 		}
-		b.WriteString("- " + escape.Replace(line) + "\n")
+		b.WriteString("- ")
+		b.WriteString(escape.Replace(line))
+		b.WriteString("\n")
 	}
 	b.WriteString("</memory>")
 	return b.String()

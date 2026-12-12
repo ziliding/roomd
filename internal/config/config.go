@@ -41,16 +41,55 @@ type Hermes struct {
 	Key string `yaml:"-"` // resolved from KeyEnv
 }
 
-// Bot is one character: a Matrix account roomd posts as, plus a Hermes profile.
+// Bot is one character: a Matrix account roomd posts as, plus the backend
+// that writes its replies (a Hermes profile, or a model roomd calls itself).
 type Bot struct {
-	Key            string `yaml:"-"` // map key, e.g. "ada"
-	Display        string `yaml:"display"`
-	MXID           string `yaml:"mxid"`
-	AccessTokenEnv string `yaml:"access_token_env"`
-	Hermes         Hermes `yaml:"hermes"`
-	Blurb          string `yaml:"blurb"`
+	Key            string  `yaml:"-"` // map key, e.g. "ada"
+	Display        string  `yaml:"display"`
+	MXID           string  `yaml:"mxid"`
+	AccessTokenEnv string  `yaml:"access_token_env"`
+	Backend        Backend `yaml:"backend"` // default hermes
+	Hermes         Hermes  `yaml:"hermes"`  // backend hermes only
+	Native         *Native `yaml:"native"`  // backend native only
+	Blurb          string  `yaml:"blurb"`
 
 	AccessToken string `yaml:"-"` // resolved from AccessTokenEnv
+}
+
+// Backend is what writes a bot's replies.
+type Backend string
+
+const (
+	// BackendHermes runs each turn on the bot's Hermes profile.
+	BackendHermes Backend = "hermes"
+	// BackendNative calls an OpenAI-compatible model directly; roomd builds
+	// the prompt and keeps the session history (internal/native).
+	BackendNative Backend = "native"
+)
+
+// Native is how roomd reaches the model of a bot with backend native.
+type Native struct {
+	BaseURL     string   `yaml:"base_url"` // OpenAI-compatible, including /v1
+	Model       string   `yaml:"model"`
+	KeyEnv      string   `yaml:"key_env"`
+	PersonaFile string   `yaml:"persona_file"` // relative to the config file
+	Temperature *float64 `yaml:"temperature"`  // omitted from the request when unset
+	MaxTokens   int      `yaml:"max_tokens"`   // omitted from the request when 0
+	// Vision attaches images to the model call. Without it a run with images
+	// is refused, and the orchestrator retries it with the images as notes.
+	Vision  bool          `yaml:"vision"`
+	History NativeHistory `yaml:"history"`
+
+	Key     string `yaml:"-"` // resolved from KeyEnv
+	Persona string `yaml:"-"` // contents of PersonaFile, read by Load
+}
+
+// NativeHistory bounds a native session's stored history. When a session
+// reaches MaxMessages, the oldest messages are dropped down to DropTo in
+// one step, cutting at a user message.
+type NativeHistory struct {
+	MaxMessages int `yaml:"max_messages"`
+	DropTo      int `yaml:"drop_to"`
 }
 
 // Router configures the optional LLM turn router (phase 2). With Enabled
@@ -323,6 +362,9 @@ const (
 	DefaultRouterTimeout   = 15 * time.Second
 	DefaultRouterWindow    = 12
 
+	DefaultNativeMaxMessages = 60
+	DefaultNativeDropTo      = 30
+
 	DefaultMemoryBank        = "roomd-group"
 	DefaultRecallMaxTokens   = 400
 	DefaultRecallBudget      = "low"
@@ -371,6 +413,23 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("group_rules_file %s is empty", cfg.GroupRulesFile)
 	}
 	var errs []error
+	for _, key := range cfg.BotKeys() {
+		n := cfg.Bots[key].Native
+		if n == nil {
+			continue
+		}
+		if !filepath.IsAbs(n.PersonaFile) {
+			n.PersonaFile = filepath.Join(dir, n.PersonaFile)
+		}
+		raw, err := os.ReadFile(n.PersonaFile)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("bots.%s.native.persona_file: %w", key, err))
+			continue
+		}
+		if n.Persona = strings.TrimSpace(string(raw)); n.Persona == "" {
+			errs = append(errs, fmt.Errorf("bots.%s.native.persona_file %s is empty", key, n.PersonaFile))
+		}
+	}
 	for _, r := range cfg.Rooms {
 		if r.RulesFile == "" {
 			r.Rules = cfg.GroupRules
@@ -392,6 +451,37 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+func isHTTPURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+// validate checks a native block; n is nil when the block is missing.
+func (n *Native) validate(where string, lookupEnv func(string) (string, bool), fail func(string, ...any)) {
+	if n == nil {
+		fail("%s is required with backend native", where)
+		return
+	}
+	if !isHTTPURL(n.BaseURL) {
+		fail("%s.base_url must be an http(s) URL", where)
+	}
+	if strings.TrimSpace(n.Model) == "" {
+		fail("%s.model is required", where)
+	}
+	if strings.TrimSpace(n.PersonaFile) == "" {
+		fail("%s.persona_file is required", where)
+	}
+	if n.MaxTokens < 0 {
+		fail("%s.max_tokens must be >= 0", where)
+	}
+	if n.Temperature != nil && (*n.Temperature < 0 || *n.Temperature > 2) {
+		fail("%s.temperature must be between 0 and 2", where)
+	}
+	if h := n.History; h.MaxMessages < 2 || h.DropTo < 1 || h.DropTo >= h.MaxMessages {
+		fail("%s.history: need 1 <= drop_to < max_messages (got drop_to %d, max_messages %d)", where, h.DropTo, h.MaxMessages)
+	}
+	n.Key = resolveEnv(lookupEnv, n.KeyEnv, where+".key_env", fail)
 }
 
 // Parse decodes and validates YAML. lookupEnv resolves secret env vars.
@@ -440,6 +530,22 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Listener == "" {
 		c.Listener = c.BotKeys().first()
+	}
+	for _, b := range c.Bots {
+		if b == nil {
+			continue
+		}
+		if b.Backend == "" {
+			b.Backend = BackendHermes
+		}
+		if n := b.Native; n != nil {
+			if n.History.MaxMessages == 0 {
+				n.History.MaxMessages = DefaultNativeMaxMessages
+			}
+			if n.History.DropTo == 0 {
+				n.History.DropTo = DefaultNativeDropTo
+			}
+		}
 	}
 	for _, r := range c.Rooms {
 		if r == nil {
@@ -641,11 +747,24 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 		} else {
 			mxids[b.MXID] = "bots." + key
 		}
-		if !strings.HasPrefix(b.Hermes.BaseURL, "http://") && !strings.HasPrefix(b.Hermes.BaseURL, "https://") {
-			fail("bots.%s.hermes.base_url must be an http(s) URL", key)
-		}
 		b.AccessToken = resolveEnv(lookupEnv, b.AccessTokenEnv, "bots."+key+".access_token_env", fail)
-		b.Hermes.Key = resolveEnv(lookupEnv, b.Hermes.KeyEnv, "bots."+key+".hermes.key_env", fail)
+		switch b.Backend {
+		case BackendHermes:
+			if b.Native != nil {
+				fail("bots.%s: a native block needs backend: native", key)
+			}
+			if !isHTTPURL(b.Hermes.BaseURL) {
+				fail("bots.%s.hermes.base_url must be an http(s) URL", key)
+			}
+			b.Hermes.Key = resolveEnv(lookupEnv, b.Hermes.KeyEnv, "bots."+key+".hermes.key_env", fail)
+		case BackendNative:
+			if b.Hermes != (Hermes{}) {
+				fail("bots.%s: backend native takes a native block, not a hermes block", key)
+			}
+			b.Native.validate("bots."+key+".native", lookupEnv, fail)
+		default:
+			fail("bots.%s.backend %q must be hermes or native", key, b.Backend)
+		}
 	}
 	c.validateRooms(fail)
 	c.validateCheckIn(fail)
