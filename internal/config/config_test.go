@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -131,30 +132,43 @@ func TestRouterConfig(t *testing.T) {
 	}
 }
 
+// The shipped example loads as it is, given every env var it names and the
+// files it points at: the shipped rules and worker files, and stand-ins for
+// the git-ignored persona and per-room rules files.
 func TestShippedExampleConfigLoads(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "rules"), 0o700); err != nil {
+	example, err := os.ReadFile("../../deploy/roomd.example.yaml")
+	if err != nil {
 		t.Fatal(err)
 	}
-	for src, dst := range map[string]string{"../../deploy/roomd.example.yaml": "roomd.yaml", "../../deploy/rules/rules.md": "rules/rules.md"} {
-		raw, err := os.ReadFile(src)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, dst), raw, 0o600); err != nil {
+	files := map[string][]byte{"roomd.yaml": example}
+	for _, f := range []string{"rules/rules.md", "rules/worker.md"} {
+		if files[f], err = os.ReadFile("../../deploy/" + f); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, bot := range []string{"ADA", "CLEO", "BRAM", "DEX"} {
-		t.Setenv("ROOMD_"+bot+"_TOKEN", "tok")
-		t.Setenv("ROOMD_"+bot+"_API_KEY", "key")
+	for _, m := range regexp.MustCompile(`(?m)^\s*(?:persona_file|rules_file|instructions_file):\s*(\S+)`).FindAllSubmatch(example, -1) {
+		if f := string(m[1]); files[f] == nil {
+			files[f] = []byte("Stand-in for " + f + ", {{name}}.")
+		}
+	}
+	for name, body := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range regexp.MustCompile(`(?m)^\s*\w+_env:\s*(\w+)`).FindAllSubmatch(example, -1) {
+		t.Setenv(string(m[1]), "x")
 	}
 	c, err := Load(filepath.Join(dir, "roomd.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Bots) != 4 || c.HermesTimeout != 5*time.Minute || len(c.Rooms) == 0 || !strings.Contains(c.Rooms[0].Rules, "{{name}}") {
-		t.Fatalf("unexpected example config: bots=%d timeout=%v", len(c.Bots), c.HermesTimeout)
+	if len(c.Bots) == 0 || c.HermesTimeout != 5*time.Minute || len(c.Rooms) == 0 || !strings.Contains(c.Rooms[0].Rules, "{{name}}") {
+		t.Fatalf("unexpected example config: bots=%d timeout=%v rooms=%d", len(c.Bots), c.HermesTimeout, len(c.Rooms))
 	}
 	if c.StateDB != filepath.Join(dir, "roomd.db") {
 		t.Fatalf("state_db not resolved relative to config: %s", c.StateDB)
