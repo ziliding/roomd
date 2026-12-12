@@ -85,6 +85,29 @@ memory:
 	}
 }
 
+func TestRoomRouterSwitch(t *testing.T) {
+	y := threeBots + `
+rooms:
+  - "!group:z"
+  - {id: "!dm:z", bots: [ada], router: false}
+  - {id: "!on:z", router: true}
+router: {enabled: true, base_url: "http://r/v1", model: m, key_env: T_ADA}
+`
+	c, err := Parse([]byte(y), env(threeEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.RouterOn(c.Rooms[0]) || c.RouterOn(c.Rooms[1]) || !c.RouterOn(c.Rooms[2]) {
+		t.Fatalf("router on: group %v, dm %v, on %v; want true, false, true",
+			c.RouterOn(c.Rooms[0]), c.RouterOn(c.Rooms[1]), c.RouterOn(c.Rooms[2]))
+	}
+	// router.enabled stays the global switch.
+	c.Router.Enabled = false
+	if c.RouterOn(c.Rooms[0]) {
+		t.Fatal("router off globally, the group room still uses it")
+	}
+}
+
 func TestRoomValidation(t *testing.T) {
 	tests := []struct{ name, rooms, wantErr string }{
 		{"unknown bot", `[{id: "!a:z", bots: [ada, dex]}]`, `"dex" is not a bot key`},
@@ -100,6 +123,7 @@ func TestRoomValidation(t *testing.T) {
 		{"unknown field names the line", "\n  - id: \"!a:z\"\n    memory: {bank-id: x}", "room at line"},
 		{"unknown memory field", `[{id: "!a:z", memory: {bank: x}}]`, "bank"},
 		{"empty list", `[]`, "at least one room"},
+		{"router on without the router", `[{id: "!a:z", router: true}]`, "router: true needs router.enabled"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

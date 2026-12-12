@@ -17,7 +17,9 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/media"
 	"github.com/ziliding/hermes-roomd/internal/memory"
 	"github.com/ziliding/hermes-roomd/internal/room"
+	"github.com/ziliding/hermes-roomd/internal/router"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
+	"github.com/ziliding/hermes-roomd/internal/turns"
 )
 
 type nopPoster struct{}
@@ -54,6 +56,44 @@ memory:
   api_url: http://placeholder
   retain: { mode: transcript, min_messages: 2 }
 `
+
+// A room with router: false gets the turn rules; the others get the router.
+func TestBuildRoomsRouterPerRoom(t *testing.T) {
+	y := `
+homeserver: http://127.0.0.1:8008
+user: "@alex:z"
+bots:
+  ada:  { display: Ada,  mxid: "@ada:z",  access_token_env: T, hermes: { base_url: "http://h/p/ada",  key_env: T } }
+  cleo: { display: Cleo, mxid: "@cleo:z", access_token_env: T, hermes: { base_url: "http://h/p/cleo", key_env: T } }
+rooms:
+  - "!group:z"
+  - {id: "!dm:z", bots: [ada], router: false}
+router: {enabled: true, base_url: "http://r/v1", model: m, key_env: T}
+`
+	cfg, err := config.Parse([]byte(y), func(string) (string, bool) { return "tok", true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range cfg.Rooms {
+		r.Rules = "rules for {{name}}"
+	}
+	store, err := transcript.Open(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	posters, runners := map[string]room.Poster{}, map[string]room.Runner{}
+	for _, k := range cfg.BotKeys() {
+		posters[k], runners[k] = nopPoster{}, hermes.New("http://h/p/"+k, "k", "")
+	}
+	specs, _ := buildRooms(cfg, store, posters, runners, nil, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, ok := specs[0].Decider.(*router.Router); !ok {
+		t.Fatalf("group room decider %T, want the router", specs[0].Decider)
+	}
+	if _, ok := specs[1].Decider.(*turns.Rules); !ok {
+		t.Fatalf("dm room decider %T, want the turn rules", specs[1].Decider)
+	}
+}
 
 // Each room gets its own cast, rules, notifier and bank: recall in
 // room A only queries roomd-a, and room B's conversation is written to roomd-b.

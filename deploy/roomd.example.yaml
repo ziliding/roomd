@@ -38,6 +38,11 @@ rooms:                                   # room IDs from Room settings → Advan
       bank_id: roomd-lounge            # this room's own bank: nothing from other rooms comes up here
       recall: { enabled: true }
       retain: { enabled: true, idle_minutes: 30, min_messages: 4 }
+  - id: "!dm:example.com"
+    name: eve-dm                       # a one-to-one chat: one bot in the cast
+    bots: [eve]
+    rules_file: rules/dm.md            # the shipped one-to-one rules: no other characters, every message gets an answer
+    router: false                      # the turn rules decide here, so she answers every message; with router.enabled on, false is the only useful value (default: router.enabled)
 
 bots:
   ada:

@@ -178,7 +178,7 @@ func TestShippedExampleConfigLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := map[string][]byte{"roomd.yaml": example}
-	for _, f := range []string{"rules/rules.md", "rules/worker.md"} {
+	for _, f := range []string{"rules/rules.md", "rules/dm.md", "rules/worker.md"} {
 		if files[f], err = os.ReadFile("../../deploy/" + f); err != nil {
 			t.Fatal(err)
 		}

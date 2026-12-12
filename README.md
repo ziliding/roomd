@@ -497,6 +497,11 @@ rooms:
     rules_file: rules/lounge.md    # group rules (default: rules/rules.md)
     memory: { bank_id: roomd-lounge, retain: { idle_minutes: 10 } }
     check_in: { enabled: true, after: 90m }
+  - id: "!ghi:example.com"
+    name: eve-dm                   # a one-to-one chat
+    bots: [eve]
+    rules_file: rules/dm.md        # the shipped one-to-one rules
+    router: false                  # turn rules here even with router.enabled (default: router.enabled)
 ```
 
 - **Cast:** turns, the router, `!explain`, `!reset`, `!continue`, memory
@@ -508,7 +513,13 @@ rooms:
 - **Notifier:** the bot that posts the room's notices: the busy and failure
   notices, `!explain` and the ⏩ button.
 - **Rules:** `rules_file` is the system prompt; `{{name}}`, `{{user}}` and
-  `{{others}}` are filled per bot.
+  `{{others}}` are filled per bot. `rules/rules.md` is written for a group;
+  `rules/dm.md` is written for a one-to-one chat (one bot in the cast): it
+  names no other characters and tells the bot to answer every message.
+- **Router:** with `router.enabled`, `router: false` makes the turn rules
+  decide in that room. In a one-bot room the turn rules give every user
+  message to that bot, while the router can plan nobody for "ok" or
+  "thanks". `router: true` is the default and needs `router.enabled`.
 - **Check-ins:** a room's `check_in` can override any of its keys; the rest
   come from the top level. A room can turn check-ins on while the top level
   leaves them off, or the other way round.
@@ -525,6 +536,7 @@ roomd refuses to start on:
 - unknown keys, missing env vars, rules files or persona files;
 - duplicate display names or room ids, or a room alias instead of a room id;
 - a notifier outside its room's cast;
+- a room with `router: true` while `router.enabled` is off;
 - a room setting (`listener`, `group_rules_file`, `max_bot_turns`,
   `background_after`) at the top level, or `listener` on a room (now
   `notifier`);

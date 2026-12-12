@@ -232,7 +232,8 @@ func newRunner(cfg *config.Config, b *config.Bot, store *transcript.Store, mgr *
 // buildRooms builds each room's cast, rules, turn engine and memory from the
 // config: one roster per room (the user plus that room's bots), the room's
 // rules rendered per bot, a decider over that cast with the room's
-// max_bot_turns, and recall/retain against the room's own bank.
+// max_bot_turns (the LLM router where cfg.RouterOn, else the turn rules),
+// and recall/retain against the room's own bank.
 func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]room.Poster, runners map[string]room.Runner,
 	routerLog io.Writer, seed uint64, log *slog.Logger) ([]room.RoomSpec, []*memory.Retainer) {
 	blurbs := map[string]string{}
@@ -258,7 +259,7 @@ func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]
 		}
 		s := seed + uint64(i)
 		var decider turns.Decider = turns.NewRules(rc.Bots, rc.MaxBotTurns, rand.New(rand.NewPCG(s, s^0x9e3779b97f4a7c15)))
-		if c := cfg.Router; c.Enabled {
+		if c := cfg.Router; cfg.RouterOn(rc) {
 			decider = router.New(router.Options{
 				BaseURL: c.BaseURL, APIKey: c.Key, Model: c.Model, Timeout: c.Timeout, Window: c.Window, JSONMode: *c.JSONMode,
 				Transcript: store, Roster: r, Blurbs: blurbs, MaxBotTurns: rc.MaxBotTurns,

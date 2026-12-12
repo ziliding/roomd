@@ -265,10 +265,13 @@ type Room struct {
 	// BackgroundAfter: a run still going after this long continues in the
 	// background and the room moves on (nil: DefaultBackgroundAfter; 0:
 	// never hand a run off to the background).
-	BackgroundAfter *Duration  `yaml:"background_after"`
-	RulesFile       string     `yaml:"rules_file"` // this room's group rules (default: DefaultRulesFile)
-	Memory          RoomMemory `yaml:"memory"`
-	CheckIn         CheckIn    `yaml:"check_in"` // overrides the top-level check_in
+	BackgroundAfter *Duration `yaml:"background_after"`
+	RulesFile       string    `yaml:"rules_file"` // this room's group rules (default: DefaultRulesFile)
+	// Router: false makes the turn rules decide in this room while
+	// router.enabled is on (nil: follow router.enabled). See RouterOn.
+	Router  *bool      `yaml:"router"`
+	Memory  RoomMemory `yaml:"memory"`
+	CheckIn CheckIn    `yaml:"check_in"` // overrides the top-level check_in
 
 	Rules         string        `yaml:"-"` // contents of the effective rules file
 	CheckInConfig CheckInConfig `yaml:"-"` // the effective check_in, resolved by validation
@@ -966,7 +969,17 @@ func (c *Config) validateRooms(fail func(string, ...any)) {
 		if r.Memory.Retain.IdleMinutes < 0 || r.Memory.Retain.MinMessages < 0 {
 			fail("%s: memory.retain.idle_minutes and min_messages must be positive", where)
 		}
+		if r.Router != nil && *r.Router && !c.Router.Enabled {
+			fail("%s: router: true needs router.enabled (the router block configures the model)", where)
+		}
 	}
+}
+
+// RouterOn reports whether the LLM router plans turns in room r: router.enabled
+// is on and the room does not set router: false. Otherwise the turn rules
+// decide there.
+func (c *Config) RouterOn(r *Room) bool {
+	return c.Router.Enabled && (r.Router == nil || *r.Router)
 }
 
 // validateCheckIn resolves each room's check_in. A room that inherits every

@@ -1,7 +1,8 @@
 # Native backend: a minimal character harness inside roomd
 
-Status: phases 1 and 2 are implemented (`internal/native`,
-`internal/tasks`, `internal/room/notice.go`); phases 3 to 5 are not.
+Status: phases 1, 2 and 4 are done (`internal/native`, `internal/tasks`,
+`internal/room/notice.go`; every character's DM runs in roomd); phases 3
+and 5 are not.
 
 ## Goal
 
@@ -53,7 +54,8 @@ native backend separates them:
   type later.
 - Streaming replies.
 - Images in delegated tasks (v1 passes text only).
-- Encrypted rooms (roomd refuses them today; unchanged).
+- Encrypted rooms. roomd has since gained them (`encryption`), separately
+  from this design.
 
 ## Overview
 
@@ -541,12 +543,14 @@ both backends can be compared in one place.
 
 ## Migration of Eve's DM
 
-1. Create an **unencrypted** room with Alex and Eve (roomd refuses
-   encrypted rooms), joined by Eve's roomd device.
-2. Add it to `rooms:` with `bots: [eve]`, its own `rules_file` (a
-   one-to-one chat, no "other characters"), and the router off (with one
-   bot, the plain rules always pick her; the router could decide that "ok"
-   needs no answer, which in a DM is a choice to make on purpose).
+Done, for every character rather than Eve alone.
+
+1. Create a room with Alex and Eve, joined by Eve's roomd device. With
+   `encryption.enabled` it can be encrypted.
+2. Add it to `rooms:` with `bots: [eve]`, `rules_file: rules/dm.md` (the
+   shipped one-to-one rules: no "other characters") and `router: false`
+   (with one bot, the turn rules always pick her; the router could decide
+   that "ok" needs no answer, which in a DM is a choice to make on purpose).
 3. Stop Eve's Hermes Matrix gateway, or exclude the room from it. A room
    with two members counts as a DM to Hermes and bypasses
    `MATRIX_ALLOWED_ROOMS`, so leaving the gateway on gives every message two
