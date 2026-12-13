@@ -10,6 +10,11 @@
 // Each run started through a Client is a hermes.run span, a child of the
 // span on Start's context, ended by the first Status that reports the run
 // terminal or unknown to Hermes.
+//
+// Client implements agent.Backend: its runs, images and errors are the
+// agent package's types, and every error it returns wraps an agent sentinel
+// (agent.ErrNoReply, agent.ErrRejected, agent.ErrRunNotFound,
+// agent.ErrSteerRefused) where one applies.
 package hermes
 
 import (
@@ -17,7 +22,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,9 +33,11 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ziliding/hermes-roomd/internal/silence"
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/tracing"
 )
+
+var _ agent.Backend = (*Client)(nil)
 
 // Client talks to one profile (the profile is chosen by BaseURL).
 type Client struct {
@@ -56,101 +62,11 @@ func New(baseURL, apiKey, model string) *Client {
 	return &Client{BaseURL: baseURL, APIKey: apiKey, Model: model, HTTP: &http.Client{Timeout: RequestTimeout}}
 }
 
-// Run statuses. completed, failed, cancelled and interrupted are terminal;
-// unknown means the run's owner restarted mid-turn and its outcome is lost.
-const (
-	StatusCompleted   = "completed"
-	StatusFailed      = "failed"
-	StatusCancelled   = "cancelled"
-	StatusInterrupted = "interrupted"
-	StatusUnknown     = "unknown"
-)
-
-// Run is the pollable state of one run.
-type Run struct {
-	ID     string
-	Status string
-	Output string // the final answer (also on a partial run)
-	Error  string // set on a hard failure
-	// Partial: the turn ended unfinished (cut short, or out of its iteration
-	// budget). Hermes reports it as failed, with output and no error.
-	Partial        bool
-	TurnExitReason string
-	// PendingSteer is steer text the agent never consumed ("" when every
-	// steer reached the model). Hermes joins several with newlines.
-	PendingSteer string
-	// AdmissionID and ExecutionGeneration identify an unknown run for
-	// ResolveUnknown.
-	AdmissionID         string
-	ExecutionGeneration int64
-}
-
-// Terminal reports whether the run has ended (unknown counts: its outcome
-// is lost and it will never complete on its own).
-func (r Run) Terminal() bool {
-	switch r.Status {
-	case StatusCompleted, StatusFailed, StatusCancelled, StatusInterrupted, StatusUnknown:
-		return true
-	}
-	return false
-}
-
-// Reply is the outcome of a run that produced something postable or an
-// intentional silence.
-type Reply struct {
-	Text    string // trimmed; "" when Silent
-	Silent  bool   // only a silence marker (or empty): post nothing, no turn
-	Partial bool   // an unfinished turn's text, still posted
-}
-
-// Reply maps a terminal run to its reply. A completed run, or a failed one
-// that still produced text and no error (a partial turn), is a reply;
-// anything else wraps ErrNoReply.
-func (r Run) Reply() (Reply, error) {
-	partial := r.Status == StatusFailed && r.Error == "" && strings.TrimSpace(r.Output) != ""
-	if r.Status != StatusCompleted && !partial {
-		msg := r.Status
-		if r.Error != "" {
-			msg += ": " + r.Error
-		}
-		return Reply{}, fmt.Errorf("%w: run %s", ErrNoReply, msg)
-	}
-	text := strings.TrimSpace(r.Output)
-	if silence.Is(text) {
-		return Reply{Silent: true}, nil
-	}
-	return Reply{Text: text, Partial: partial || r.Partial}, nil
-}
-
-// ErrNoReply wraps every failure that means "post nothing": a failed,
-// cancelled, interrupted or lost run, HTTP errors, exhausted 429 retries.
-var ErrNoReply = errors.New("hermes: no reply")
-
-// ErrRejected means Hermes refused the request itself (a 4xx other than
-// 429), so sending it again unchanged won't help.
-var ErrRejected = fmt.Errorf("%w: request rejected", ErrNoReply)
-
-// ErrRunNotFound means Hermes no longer knows the run (HTTP 404): its
-// outcome is lost. Other polling errors are transient.
-var ErrRunNotFound = fmt.Errorf("%w: run not found", ErrNoReply)
-
-// ErrSteerRefused means the run no longer accepts steer input (HTTP 409:
-// it finished, is stopping, or is not running yet).
-var ErrSteerRefused = errors.New("hermes: steer refused")
-
 type runRequest struct {
 	Model        string `json:"model,omitempty"`
 	Input        any    `json:"input"` // a string, or one user message with content parts
 	SessionID    string `json:"session_id"`
 	Instructions string `json:"instructions"`
-}
-
-// Image is a picture attached to a run's input. Label is a line of text put
-// right before it (who posted it, its name), so the model can refer to it.
-type Image struct {
-	Label string
-	MIME  string
-	Data  []byte
 }
 
 type contentPart struct {
@@ -171,7 +87,7 @@ type inputMessage struct {
 // runInput is the plain text when there are no images; otherwise one user
 // message whose content is the text, then each image's label and the image
 // as a data URL (the OpenAI shape Hermes passes on to a vision model).
-func runInput(text string, images []Image) any {
+func runInput(text string, images []agent.Image) any {
 	if len(images) == 0 {
 		return text
 	}
@@ -205,7 +121,7 @@ type runStatus struct {
 // The run is a hermes.run span, a child of the span on ctx. It ends when
 // Status first reports the run terminal or unknown to Hermes; a run that is
 // never polled to its end leaves no span.
-func (c *Client) Start(ctx context.Context, sessionID, instructions, input string, images ...Image) (string, error) {
+func (c *Client) Start(ctx context.Context, sessionID, instructions, input string, images ...agent.Image) (string, error) {
 	_, span := tracing.Tracer().Start(ctx, "hermes.run", trace.WithAttributes(
 		tracing.Kind(tracing.KindAgent), attribute.String(tracing.SessionID, sessionID),
 		attribute.String("hermes.profile", c.BaseURL), attribute.String(tracing.InputValue, input),
@@ -223,7 +139,7 @@ func (c *Client) Start(ctx context.Context, sessionID, instructions, input strin
 
 // endSpan ends run id's span with its final state (err: Hermes no longer
 // knows the run).
-func (c *Client) endSpan(id string, r Run, err error) {
+func (c *Client) endSpan(id string, r agent.Run, err error) {
 	v, ok := c.spans.LoadAndDelete(id)
 	if !ok {
 		return
@@ -234,14 +150,14 @@ func (c *Client) endSpan(id string, r Run, err error) {
 	} else {
 		span.SetAttributes(attribute.String("roomd.run_status", r.Status), attribute.String(tracing.OutputValue, r.Output),
 			attribute.Bool("roomd.partial", r.Partial), attribute.String("hermes.turn_exit_reason", r.TurnExitReason))
-		if r.Status != StatusCompleted && !r.Partial {
+		if r.Status != agent.StatusCompleted && !r.Partial {
 			tracing.Fail(span, r.Status+": "+r.Error, nil)
 		}
 	}
 	span.End()
 }
 
-func (c *Client) start(ctx context.Context, sessionID, instructions, input string, images []Image) (string, error) {
+func (c *Client) start(ctx context.Context, sessionID, instructions, input string, images []agent.Image) (string, error) {
 	body, err := json.Marshal(runRequest{Model: c.Model, Input: runInput(input, images), SessionID: sessionID, Instructions: instructions})
 	if err != nil {
 		return "", err
@@ -253,11 +169,11 @@ func (c *Client) start(ctx context.Context, sessionID, instructions, input strin
 	for attempt := 0; ; attempt++ {
 		code, hdr, raw, err := c.do(ctx, http.MethodPost, "/v1/runs", body)
 		if err != nil {
-			return "", fmt.Errorf("%w: %v", ErrNoReply, err)
+			return "", fmt.Errorf("%w: %v", agent.ErrNoReply, err)
 		}
 		if code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable && hdr.Get("Retry-After") != "" {
 			if attempt >= maxRetries {
-				return "", fmt.Errorf("%w: HTTP %d after %d retries", ErrNoReply, code, attempt)
+				return "", fmt.Errorf("%w: HTTP %d after %d retries", agent.ErrNoReply, code, attempt)
 			}
 			if err := c.sleep(ctx, c.backoff(hdr.Get("Retry-After"), attempt)); err != nil {
 				return "", err
@@ -265,41 +181,41 @@ func (c *Client) start(ctx context.Context, sessionID, instructions, input strin
 			continue
 		}
 		if code != http.StatusOK && code != http.StatusAccepted {
-			kind := ErrNoReply
+			kind := agent.ErrNoReply
 			if code >= 400 && code < 500 {
-				kind = ErrRejected
+				kind = agent.ErrRejected
 			}
 			return "", fmt.Errorf("%w: HTTP %d: %s%s", kind, code, errorMessage(raw), statusHint(code))
 		}
 		var st runStatus
 		if err := json.Unmarshal(raw, &st); err != nil || st.RunID == "" {
-			return "", fmt.Errorf("%w: no run_id in %s", ErrNoReply, truncate(string(raw), 200))
+			return "", fmt.Errorf("%w: no run_id in %s", agent.ErrNoReply, truncate(string(raw), 200))
 		}
 		return st.RunID, nil
 	}
 }
 
 // Status polls one run. A run Hermes no longer knows (404) returns
-// ErrRunNotFound; any other error (429, 5xx while Hermes drains, transport)
+// agent.ErrRunNotFound; any other error (429, 5xx while Hermes drains, transport)
 // is worth retrying.
-func (c *Client) Status(ctx context.Context, runID string) (Run, error) {
+func (c *Client) Status(ctx context.Context, runID string) (agent.Run, error) {
 	code, _, raw, err := c.do(ctx, http.MethodGet, "/v1/runs/"+runID, nil)
 	if err != nil {
-		return Run{}, err
+		return agent.Run{}, err
 	}
 	if code == http.StatusNotFound {
-		err := fmt.Errorf("%w: %s", ErrRunNotFound, errorMessage(raw))
-		c.endSpan(runID, Run{}, err)
-		return Run{}, err
+		err := fmt.Errorf("%w: %s", agent.ErrRunNotFound, errorMessage(raw))
+		c.endSpan(runID, agent.Run{}, err)
+		return agent.Run{}, err
 	}
 	if code != http.StatusOK {
-		return Run{}, fmt.Errorf("run status: HTTP %d: %s", code, errorMessage(raw))
+		return agent.Run{}, fmt.Errorf("run status: HTTP %d: %s", code, errorMessage(raw))
 	}
 	var st runStatus
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return Run{}, fmt.Errorf("bad run status JSON: %v", err)
+		return agent.Run{}, fmt.Errorf("bad run status JSON: %v", err)
 	}
-	r := Run{
+	r := agent.Run{
 		ID: runID, Status: st.Status, Output: st.Output, Error: looseString(st.Error),
 		PendingSteer: looseString(st.PendingSteer), Partial: st.Partial, TurnExitReason: st.TurnExitReason, AdmissionID: st.AdmissionID, ExecutionGeneration: st.ExecutionGeneration,
 	}
@@ -310,7 +226,7 @@ func (c *Client) Status(ctx context.Context, runID string) (Run, error) {
 }
 
 // Steer injects text into a running run. A 409 (the run is not accepting
-// steer input) returns ErrSteerRefused.
+// steer input) returns agent.ErrSteerRefused.
 func (c *Client) Steer(ctx context.Context, runID, text string) error {
 	body, _ := json.Marshal(map[string]string{"input": text})
 	code, _, raw, err := c.do(ctx, http.MethodPost, "/v1/runs/"+runID+"/steer", body)
@@ -321,7 +237,7 @@ func (c *Client) Steer(ctx context.Context, runID, text string) error {
 	case http.StatusOK:
 		return nil
 	case http.StatusConflict:
-		return fmt.Errorf("%w: %s", ErrSteerRefused, errorMessage(raw))
+		return fmt.Errorf("%w: %s", agent.ErrSteerRefused, errorMessage(raw))
 	}
 	return fmt.Errorf("steer: HTTP %d: %s", code, errorMessage(raw))
 }
@@ -340,7 +256,7 @@ func (c *Client) Stop(ctx context.Context, runID string) error {
 
 // ResolveUnknown acknowledges that an unknown run will never finish, so
 // Hermes stops holding later turns in that session behind it.
-func (c *Client) ResolveUnknown(ctx context.Context, r Run) error {
+func (c *Client) ResolveUnknown(ctx context.Context, r agent.Run) error {
 	body, _ := json.Marshal(map[string]any{"admission_id": r.AdmissionID, "execution_generation": r.ExecutionGeneration})
 	code, _, raw, err := c.do(ctx, http.MethodPost, "/v1/runs/"+r.ID+"/resolve-unknown", body)
 	if err != nil {

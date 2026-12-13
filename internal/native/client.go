@@ -16,7 +16,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ziliding/hermes-roomd/internal/hermes"
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/tracing"
 )
 
@@ -42,11 +42,11 @@ func NewClient(baseURL, apiKey, model string) *Client {
 // Message is one chat message. Images are sent as image_url parts after
 // the text; they are never stored in the session history.
 type Message struct {
-	Role       string         `json:"role"` // system | user | assistant | tool
-	Content    string         `json:"content"`
-	ToolCalls  []ToolCall     `json:"tool_calls,omitempty"`   // assistant
-	ToolCallID string         `json:"tool_call_id,omitempty"` // tool
-	Images     []hermes.Image `json:"-"`
+	Role       string        `json:"role"` // system | user | assistant | tool
+	Content    string        `json:"content"`
+	ToolCalls  []ToolCall    `json:"tool_calls,omitempty"`   // assistant
+	ToolCallID string        `json:"tool_call_id,omitempty"` // tool
+	Images     []agent.Image `json:"-"`
 }
 
 // ToolCall is one function call the model asked for.

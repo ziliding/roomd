@@ -18,6 +18,7 @@ import (
 	"time"
 	_ "time/tzdata" // check_in.timezone works even where the host has no zoneinfo
 
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/config"
 	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/hindsight"
@@ -96,7 +97,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 
 	keys := cfg.BotKeys()
 	mgr := newTasks(cfg, store, log)
-	runnerFor := map[string]room.Runner{}
+	runnerFor := map[string]agent.Backend{}
 	senders := map[string]*matrixio.Sender{}
 	for _, k := range keys {
 		b := cfg.Bots[k]
@@ -149,7 +150,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	}
 
 	posters := map[string]room.Poster{}
-	runners := map[string]room.Runner{}
+	runners := map[string]agent.Backend{}
 	for _, k := range keys {
 		posters[k], runners[k] = senders[k], runnerFor[k]
 	}
@@ -225,7 +226,7 @@ func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) *ta
 }
 
 // newRunner returns the backend that writes a bot's replies.
-func newRunner(cfg *config.Config, b *config.Bot, store *transcript.Store, mgr *tasks.Manager, log *slog.Logger) room.Runner {
+func newRunner(cfg *config.Config, b *config.Bot, store *transcript.Store, mgr *tasks.Manager, log *slog.Logger) agent.Backend {
 	if b.Backend != config.BackendNative {
 		return hermes.New(b.Hermes.BaseURL, b.Hermes.Key, b.Hermes.Model)
 	}
@@ -249,7 +250,7 @@ func newRunner(cfg *config.Config, b *config.Bot, store *transcript.Store, mgr *
 // rules rendered per bot, a decider over that cast with the room's
 // max_bot_turns (the LLM router where cfg.RouterOn, else the turn rules),
 // and recall/retain against the room's own bank.
-func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]room.Poster, runners map[string]room.Runner,
+func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]room.Poster, runners map[string]agent.Backend,
 	routerLog io.Writer, seed uint64, log *slog.Logger) ([]room.RoomSpec, []*memory.Retainer) {
 	blurbs := map[string]string{}
 	for k, b := range cfg.Bots {
@@ -268,7 +269,7 @@ func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]
 		var bots []*room.Bot
 		for _, k := range rc.Bots {
 			bots = append(bots, &room.Bot{
-				Key: k, Poster: posters[k], Hermes: runners[k],
+				Key: k, Poster: posters[k], Backend: runners[k],
 				System: room.SystemPrompt(rc.Rules, r, k, blurbs), // per room: the room's rules and cast
 			})
 		}

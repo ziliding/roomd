@@ -5,7 +5,57 @@ run:
   build-tags: [goolm]
 
 linters:
+  enable:
+    - depguard
   settings:
+    depguard:
+      # The package layers of docs/design/agents.md: the agent runtime
+      # (agent, the backends, tools, tasks) knows nothing of Matrix or of
+      # how a room picks speakers, the two backends know nothing of each
+      # other, and agent is the contract that depends on no other layer.
+      rules:
+        runtime:
+          files:
+            - "**/internal/agent/**"
+            - "**/internal/native/**"
+            - "**/internal/hermes/**"
+            - "**/internal/tools/**"
+            - "**/internal/tasks/**"
+          deny:
+            - pkg: github.com/ziliding/hermes-roomd/internal/matrixio
+              desc: the agent runtime does not depend on Matrix
+            - pkg: github.com/ziliding/hermes-roomd/internal/room
+              desc: the agent runtime does not depend on the room layer
+            - pkg: github.com/ziliding/hermes-roomd/internal/router
+              desc: the agent runtime does not depend on the room layer
+            - pkg: github.com/ziliding/hermes-roomd/internal/turns
+              desc: the agent runtime does not depend on the room layer
+            - pkg: github.com/ziliding/hermes-roomd/internal/roster
+              desc: the agent runtime does not depend on the room layer
+            - pkg: github.com/ziliding/hermes-roomd/internal/checkin
+              desc: the agent runtime does not depend on the room layer
+        native:
+          files:
+            - "**/internal/native/**"
+          deny:
+            - pkg: github.com/ziliding/hermes-roomd/internal/hermes
+              desc: backends share types through internal/agent, not each other
+        hermes:
+          files:
+            - "**/internal/hermes/**"
+          deny:
+            - pkg: github.com/ziliding/hermes-roomd/internal/native
+              desc: backends share types through internal/agent, not each other
+        agent:
+          list-mode: lax
+          files:
+            - "**/internal/agent/**"
+          allow:
+            - github.com/ziliding/hermes-roomd/internal/silence
+            - github.com/ziliding/hermes-roomd/internal/tracing
+          deny:
+            - pkg: github.com/ziliding/hermes-roomd/internal
+              desc: agent imports nothing from roomd but silence and tracing
     errcheck:
       # Errors these calls return carry no information roomd acts on:
       # closing a reader or a finished query, rolling back a transaction

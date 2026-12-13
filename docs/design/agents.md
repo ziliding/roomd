@@ -1,6 +1,6 @@
 # Agents: one kind of bot, with or without a room seat
 
-Status: proposed. Nothing in this document is implemented. It builds on
+Status: phase 1 is done (`internal/agent`, the depguard rules). It builds on
 `docs/design/native-backend.md` (phases 1 to 4 done) and replaces its
 `workers` block and its v1 non-goal "Replacing Hermes for the workers".
 
@@ -377,7 +377,11 @@ nothing the user sees, except where the phase says otherwise.
 
 **1. The contract package.** `internal/agent` with `Run`, `Image` and the
 `Backend` interface; `hermes`, `native`, `tasks` and `room` use them;
-depguard rules on. No behaviour change.
+depguard rules on. No behaviour change. Done: `room.Runner` became
+`agent.Backend` and `room.Bot.Hermes` became `Bot.Backend`; `tasks.Runner`
+stays, as `agent.Backend` without `Steer`. The error sentinels moved too,
+so their messages read "no reply" and "steer refused" without the
+"hermes:" prefix.
 
 **2. One config shape.** `providers`, `agents`, `seat`, `delegation`;
 the conversion from the old shape; README.md and

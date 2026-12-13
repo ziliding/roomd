@@ -53,9 +53,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/commands"
 	"github.com/ziliding/hermes-roomd/internal/contextbuild"
-	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/matrixio"
 	"github.com/ziliding/hermes-roomd/internal/media"
 	"github.com/ziliding/hermes-roomd/internal/roster"
@@ -81,15 +81,6 @@ type Poster interface {
 	Download(ctx context.Context, mxc, key string, maxBytes int64) ([]byte, error)
 }
 
-// Runner drives runs on one bot's Hermes profile (see hermes.Client).
-type Runner interface {
-	Start(ctx context.Context, sessionID, instructions, input string, images ...hermes.Image) (string, error)
-	Status(ctx context.Context, runID string) (hermes.Run, error)
-	Steer(ctx context.Context, runID, text string) error
-	Stop(ctx context.Context, runID string) error
-	ResolveUnknown(ctx context.Context, run hermes.Run) error
-}
-
 // Memory supplies the recollections block for one bot turn ("" for none)
 // and the ids of the memories in it. It must never fail a turn: errors are
 // its own to log. Delivered is called only after the run succeeded (Hermes
@@ -102,10 +93,10 @@ type Memory interface {
 
 // Bot is everything the orchestrator needs to make one character speak.
 type Bot struct {
-	Key    string
-	Poster Poster
-	Hermes Runner
-	System string // byte-identical on every call (keeps Hermes' prompt cache warm)
+	Key     string
+	Poster  Poster
+	Backend agent.Backend // runs the bot's turns (hermes.Client or native.Runner)
+	System  string        // byte-identical on every call (keeps Hermes' prompt cache warm)
 }
 
 // Defaults for Options left zero.
@@ -898,7 +889,7 @@ func (o *Orchestrator) steerInto(ctx context.Context, w *worker, q queued, addr 
 	case j.steers <- req:
 		err = <-req.reply
 	case <-j.polling:
-		err = fmt.Errorf("%w: the run already ended", hermes.ErrSteerRefused)
+		err = fmt.Errorf("%w: the run already ended", agent.ErrSteerRefused)
 	case <-ctx.Done():
 		return
 	}
@@ -948,7 +939,7 @@ type job struct {
 	announced chan struct{} // closed once the hand-off notice is posted
 
 	// Set by follow before done is closed (or before it finishes the job itself).
-	run     hermes.Run
+	run     agent.Run
 	err     error
 	steered []steerReq // accepted by Hermes
 
@@ -1052,11 +1043,11 @@ func (o *Orchestrator) speakReplying(ctx context.Context, w *worker, botKey, tri
 	att := o.images(ctx, w, bot.Poster, botKey, person.MXID, fresh, log)
 	turnCtx, span := startTurn(ctx, roomID, botKey, trigger, sid, att.input(framed))
 	runCtx := tasks.WithRunMeta(turnCtx, o.runMeta(w, botKey, req))
-	runID, err := bot.Hermes.Start(runCtx, sid, bot.System, att.input(framed), att.images...)
-	if errors.Is(err, hermes.ErrRejected) && len(att.images) > 0 {
+	runID, err := bot.Backend.Start(runCtx, sid, bot.System, att.input(framed), att.images...)
+	if errors.Is(err, agent.ErrRejected) && len(att.images) > 0 {
 		log.Warn("hermes refused the run with images; retrying without them", "err", err)
 		att = att.withoutImages(w, botKey)
-		runID, err = bot.Hermes.Start(runCtx, sid, bot.System, att.input(framed))
+		runID, err = bot.Backend.Start(runCtx, sid, bot.System, att.input(framed))
 	}
 	if err != nil {
 		// Cursor stays put: the same delta is offered next time.
@@ -1128,7 +1119,7 @@ func (o *Orchestrator) follow(ctx context.Context, w *worker, j *job) {
 	deadline := time.NewTimer(o.runTimeout - o.now().Sub(j.start))
 	defer deadline.Stop()
 
-	var run hermes.Run
+	var run agent.Run
 	var runErr error
 loop:
 	for {
@@ -1145,24 +1136,24 @@ loop:
 		case <-typingTick.C:
 			typing(ctx, true)
 		case req := <-j.steers:
-			err := bot.Hermes.Steer(ctx, j.runID, req.text)
+			err := bot.Backend.Steer(ctx, j.runID, req.text)
 			if err == nil {
 				j.steered = append(j.steered, req)
 			}
 			req.reply <- err
 		case <-deadline.C:
 			c, cancel := bg()
-			if err := bot.Hermes.Stop(c, j.runID); err != nil {
+			if err := bot.Backend.Stop(c, j.runID); err != nil {
 				log.Warn("stopping a timed-out run", "err", err)
 			}
 			cancel()
-			run, runErr = hermes.Run{ID: j.runID, Status: statusTimeout}, fmt.Errorf("%w: run took longer than %v; stopped", hermes.ErrNoReply, o.runTimeout)
+			run, runErr = agent.Run{ID: j.runID, Status: statusTimeout}, fmt.Errorf("%w: run took longer than %v; stopped", agent.ErrNoReply, o.runTimeout)
 			break loop
 		case <-poll.C:
-			r, err := bot.Hermes.Status(ctx, j.runID)
+			r, err := bot.Backend.Status(ctx, j.runID)
 			if err != nil {
-				if errors.Is(err, hermes.ErrRunNotFound) { // Hermes no longer knows the run
-					run, runErr = hermes.Run{ID: j.runID, Status: hermes.StatusFailed}, err
+				if errors.Is(err, agent.ErrRunNotFound) { // Hermes no longer knows the run
+					run, runErr = agent.Run{ID: j.runID, Status: agent.StatusFailed}, err
 					break loop
 				}
 				log.Debug("polling run status (will retry)", "err", err)
@@ -1177,10 +1168,10 @@ loop:
 	close(j.polling)
 	c, cancel := bg()
 	typing(c, false)
-	if run.Status == hermes.StatusUnknown {
+	if run.Status == agent.StatusUnknown {
 		// The run's owner restarted mid-turn. Acknowledge it, or Hermes holds
 		// this session's later turns behind it.
-		if err := bot.Hermes.ResolveUnknown(c, run); err != nil {
+		if err := bot.Backend.ResolveUnknown(c, run); err != nil {
 			log.Warn("resolving a run with an unknown outcome", "err", err)
 		}
 	}
@@ -1368,9 +1359,9 @@ func failureNotice(name, status string) string {
 	switch status {
 	case statusTimeout:
 		return name + " ran out of time on that task and stopped."
-	case hermes.StatusCancelled:
+	case agent.StatusCancelled:
 		return name + "'s task was cancelled."
-	case hermes.StatusInterrupted, hermes.StatusUnknown:
+	case agent.StatusInterrupted, agent.StatusUnknown:
 		return name + "'s task was interrupted (Hermes restarted)."
 	}
 	return name + " couldn't finish that task."
@@ -1547,7 +1538,7 @@ const (
 
 // attachments are the images for one run and notes on those left out.
 type attachments struct {
-	images  []hermes.Image
+	images  []agent.Image
 	notes   []string
 	lastSeq int64 // the last attached image's seq
 }
@@ -1628,7 +1619,7 @@ func (o *Orchestrator) images(ctx context.Context, w *worker, p Poster, botKey, 
 			continue
 		}
 		total += len(data)
-		a.images = append(a.images, hermes.Image{Label: describeImage(w, e) + ":", MIME: mime, Data: data})
+		a.images = append(a.images, agent.Image{Label: describeImage(w, e) + ":", MIME: mime, Data: data})
 		a.lastSeq = e.Seq
 	}
 	return a

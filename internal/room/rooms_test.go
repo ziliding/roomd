@@ -41,7 +41,7 @@ func newRoomsHarness(t *testing.T) *harness {
 		var bots []*Bot
 		for _, k := range cast {
 			people = append(people, allPeople[k])
-			bots = append(bots, &Bot{Key: k, Poster: fakePoster{h, k}, Hermes: h.runner(k), System: prefix + "-SYS-" + k})
+			bots = append(bots, &Bot{Key: k, Poster: fakePoster{h, k}, Backend: h.runner(k), System: prefix + "-SYS-" + k})
 		}
 		return RoomSpec{
 			ID: id, Roster: roster.New("@alex:z", "Alex", people), Bots: bots, Notifier: listener,

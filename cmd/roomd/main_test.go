@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/config"
 	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/media"
@@ -82,7 +83,7 @@ router: {enabled: true, base_url: "http://r/v1", model: m, key_env: T}
 		t.Fatal(err)
 	}
 	defer store.Close()
-	posters, runners := map[string]room.Poster{}, map[string]room.Runner{}
+	posters, runners := map[string]room.Poster{}, map[string]agent.Backend{}
 	for _, k := range cfg.BotKeys() {
 		posters[k], runners[k] = nopPoster{}, hermes.New("http://h/p/"+k, "k", "")
 	}
@@ -128,7 +129,7 @@ func TestBuildRoomsPerRoomCastAndBank(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	posters, runners := map[string]room.Poster{}, map[string]room.Runner{}
+	posters, runners := map[string]room.Poster{}, map[string]agent.Backend{}
 	for _, k := range cfg.BotKeys() {
 		posters[k], runners[k] = nopPoster{}, hermes.New("http://h/p/"+k, "k", "")
 	}

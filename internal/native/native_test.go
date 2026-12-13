@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziliding/hermes-roomd/internal/hermes"
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/native/nativetest"
 	"github.com/ziliding/hermes-roomd/internal/tasks"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
@@ -31,7 +31,7 @@ func newRunner(t *testing.T, srv *nativetest.Server, mod func(*Options)) (*Runne
 }
 
 // finish starts a run and waits for it to end.
-func finish(t *testing.T, r *Runner, sid, input string, images ...hermes.Image) hermes.Run {
+func finish(t *testing.T, r *Runner, sid, input string, images ...agent.Image) agent.Run {
 	t.Helper()
 	id, err := r.Start(context.Background(), sid, "rules for eve", input, images...)
 	if err != nil {
@@ -40,7 +40,7 @@ func finish(t *testing.T, r *Runner, sid, input string, images ...hermes.Image) 
 	return wait(t, r, id)
 }
 
-func wait(t *testing.T, r *Runner, id string) hermes.Run {
+func wait(t *testing.T, r *Runner, id string) agent.Run {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -54,7 +54,7 @@ func wait(t *testing.T, r *Runner, id string) hermes.Run {
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatalf("run %s did not end", id)
-	return hermes.Run{}
+	return agent.Run{}
 }
 
 func roles(msgs []nativetest.Message) string {
@@ -71,7 +71,7 @@ func TestRunsCarryTheSessionHistory(t *testing.T) {
 		return nativetest.Reply{Content: []string{"", "hi Alex", "<think>hmm</think>\nfine"}[n]}
 	}
 	r, _ := newRunner(t, srv, func(o *Options) { v := 0.8; o.Client.Temperature = &v; o.Client.MaxTokens = 512 })
-	if st := finish(t, r, "s1", "hello"); st.Status != hermes.StatusCompleted || st.Output != "hi Alex" {
+	if st := finish(t, r, "s1", "hello"); st.Status != agent.StatusCompleted || st.Output != "hi Alex" {
 		t.Fatalf("first run %+v", st)
 	}
 	if st := finish(t, r, "s1", "how are you"); st.Output != "fine" {
@@ -125,10 +125,10 @@ func TestAFailedRunStoresNothing(t *testing.T) {
 	r, store := newRunner(t, srv, nil)
 	finish(t, r, "s1", "one")
 	st := finish(t, r, "s1", "two")
-	if st.Status != hermes.StatusFailed || !strings.Contains(st.Error, "HTTP 500") {
+	if st.Status != agent.StatusFailed || !strings.Contains(st.Error, "HTTP 500") {
 		t.Fatalf("failed run %+v", st)
 	}
-	if _, err := st.Reply(); !errors.Is(err, hermes.ErrNoReply) {
+	if _, err := st.Reply(); !errors.Is(err, agent.ErrNoReply) {
 		t.Fatalf("a failed run maps to %v", err)
 	}
 	if h, _ := store.NativeHistory(context.Background(), "s1"); len(h) != 2 {
@@ -157,7 +157,7 @@ func TestStopCancelsAndStoresNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(release)
-	if st := wait(t, r, id); st.Status != hermes.StatusCancelled {
+	if st := wait(t, r, id); st.Status != agent.StatusCancelled {
 		t.Fatalf("stopped run %+v", st)
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -167,10 +167,10 @@ func TestStopCancelsAndStoresNothing(t *testing.T) {
 }
 
 func TestImagesNeedVision(t *testing.T) {
-	img := hermes.Image{Label: "Alex's image (cat.png):", MIME: "image/png", Data: []byte("png")}
+	img := agent.Image{Label: "Alex's image (cat.png):", MIME: "image/png", Data: []byte("png")}
 	srv := nativetest.New(t)
 	r, _ := newRunner(t, srv, nil)
-	if _, err := r.Start(context.Background(), "s1", "rules", "look", img); !errors.Is(err, hermes.ErrRejected) {
+	if _, err := r.Start(context.Background(), "s1", "rules", "look", img); !errors.Is(err, agent.ErrRejected) {
 		t.Fatalf("images without vision: err = %v", err)
 	}
 
@@ -201,10 +201,10 @@ func TestLengthFinishIsPartial(t *testing.T) {
 
 func TestSteerRefusedAndUnknownRuns(t *testing.T) {
 	r, _ := newRunner(t, nativetest.New(t), nil)
-	if err := r.Steer(context.Background(), "native-1", "hey"); !errors.Is(err, hermes.ErrSteerRefused) {
+	if err := r.Steer(context.Background(), "native-1", "hey"); !errors.Is(err, agent.ErrSteerRefused) {
 		t.Fatalf("steer: %v", err)
 	}
-	if _, err := r.Status(context.Background(), "native-99"); !errors.Is(err, hermes.ErrRunNotFound) {
+	if _, err := r.Status(context.Background(), "native-99"); !errors.Is(err, agent.ErrRunNotFound) {
 		t.Fatalf("status of an unknown run: %v", err)
 	}
 }
@@ -263,7 +263,7 @@ func TestToolLoopDelegatesAndStoresTheRounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := wait(t, r, id); st.Status != hermes.StatusCompleted || st.Output != "On it." || st.Partial {
+	if st := wait(t, r, id); st.Status != agent.StatusCompleted || st.Output != "On it." || st.Partial {
 		t.Fatalf("run %+v", st)
 	}
 	if len(ft.delegated) != 1 || ft.delegated[0].Task != "check the image server" || ft.delegated[0].MaxOpen != 2 ||
@@ -325,7 +325,7 @@ func TestToolErrorsAndRoundCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := wait(t, r, id)
-	if st.Status != hermes.StatusCompleted || st.Output != "I couldn't start it." || !st.Partial {
+	if st.Status != agent.StatusCompleted || st.Output != "I couldn't start it." || !st.Partial {
 		t.Fatalf("run %+v", st)
 	}
 	if n := len(srv.Requests()); n != 3 {
@@ -338,7 +338,7 @@ func TestToolErrorsAndRoundCap(t *testing.T) {
 	srv.Handle = func(int, nativetest.Request) nativetest.Reply {
 		return nativetest.Reply{ToolCalls: []nativetest.ToolCall{{ID: "c", Name: "nope", Arguments: `{}`}}}
 	}
-	if st := finish(t, r, "s2", "do it"); st.Status != hermes.StatusFailed || !strings.Contains(st.Error, "tool rounds exhausted") {
+	if st := finish(t, r, "s2", "do it"); st.Status != agent.StatusFailed || !strings.Contains(st.Error, "tool rounds exhausted") {
 		t.Fatalf("no text at the cap: %+v", st)
 	}
 }

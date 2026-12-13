@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/hermes/hermestest"
 	"github.com/ziliding/hermes-roomd/internal/matrixio"
@@ -92,7 +93,7 @@ func (h *harness) startServer() {
 }
 
 // runner is bot's Hermes profile on the fake server.
-func (h *harness) runner(bot string) Runner {
+func (h *harness) runner(bot string) agent.Backend {
 	c := hermes.New(h.srv.BaseURL(bot), "k", "")
 	return c
 }
@@ -209,7 +210,7 @@ func newHarnessWith(t *testing.T, ho harnessOpts, reply func(bot string, n int) 
 	h.startServer()
 	var bots []*Bot
 	for _, k := range []string{"ada", "cleo"} {
-		bots = append(bots, &Bot{Key: k, Poster: fakePoster{h, k}, Hermes: h.runner(k), System: "SYS-" + k})
+		bots = append(bots, &Bot{Key: k, Poster: fakePoster{h, k}, Backend: h.runner(k), System: "SYS-" + k})
 	}
 	var decider turns.Decider = turns.NewRules([]string{"ada", "cleo"}, ho.maxTurns, rand.New(rand.NewPCG(1, 1)))
 	if ho.decider != nil {

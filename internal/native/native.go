@@ -2,8 +2,8 @@
 // an OpenAI-compatible model directly, builds the system message and keeps
 // the session history, in place of a Hermes profile.
 //
-// Runner implements the orchestrator's Runner interface, so a native bot is
-// driven exactly like a Hermes one: Start returns a run id at once, the run
+// Runner implements agent.Backend, so a native bot is driven exactly like a
+// Hermes one: Start returns a run id at once, the run
 // goes on in a goroutine, and Status reports it until it ends.
 //
 //   - The system message is the persona, a blank line, the instructions the
@@ -22,7 +22,7 @@
 //     message with its tool calls, every tool result, and the reply. A
 //     failed or stopped run stores nothing, so the orchestrator offers the
 //     same input again next time. Tasks it delegated keep running.
-//   - With Vision off, a run with images is refused with hermes.ErrRejected;
+//   - With Vision off, a run with images is refused with agent.ErrRejected;
 //     the orchestrator then retries it with the images as notes.
 //   - Steering is always refused. Runs live in this process only, so none is
 //     ever unknown after a restart.
@@ -44,7 +44,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ziliding/hermes-roomd/internal/hermes"
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/tasks"
 	"github.com/ziliding/hermes-roomd/internal/tracing"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
@@ -86,6 +86,8 @@ type Options struct {
 // DefaultMaxToolRounds is MaxToolRounds when it is left 0.
 const DefaultMaxToolRounds = 4
 
+var _ agent.Backend = (*Runner)(nil)
+
 // Runner runs one native bot's turns.
 type Runner struct {
 	o       Options
@@ -98,7 +100,7 @@ type Runner struct {
 }
 
 type run struct {
-	state  hermes.Run
+	state  agent.Run
 	cancel context.CancelFunc
 	ended  time.Time
 }
@@ -132,22 +134,22 @@ func (r *Runner) System(instructions string) string {
 func (r *Runner) Tools() []Tool { return r.tools }
 
 // Start begins a run on sessionID and returns its id at once.
-func (r *Runner) Start(ctx context.Context, sessionID, instructions, input string, images ...hermes.Image) (string, error) {
+func (r *Runner) Start(ctx context.Context, sessionID, instructions, input string, images ...agent.Image) (string, error) {
 	if len(images) > 0 && !r.o.Vision {
-		return "", fmt.Errorf("%w: this model is configured without vision", hermes.ErrRejected)
+		return "", fmt.Errorf("%w: this model is configured without vision", agent.ErrRejected)
 	}
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	r.mu.Lock()
 	r.sweep()
 	r.next++
 	id := fmt.Sprintf("native-%d", r.next)
-	r.runs[id] = &run{state: hermes.Run{ID: id, Status: StatusRunning}, cancel: cancel}
+	r.runs[id] = &run{state: agent.Run{ID: id, Status: StatusRunning}, cancel: cancel}
 	r.mu.Unlock()
 	go r.execute(runCtx, id, sessionID, r.System(instructions), input, images)
 	return id, nil
 }
 
-func (r *Runner) execute(ctx context.Context, id, sessionID, system, input string, images []hermes.Image) {
+func (r *Runner) execute(ctx context.Context, id, sessionID, system, input string, images []agent.Image) {
 	log := r.o.Log.With("run", id, "session", sessionID)
 	ctx, span := tracing.Tracer().Start(ctx, "native.run", trace.WithAttributes(
 		tracing.Kind(tracing.KindAgent), attribute.String(tracing.SessionID, sessionID),
@@ -227,10 +229,10 @@ func (r *Runner) execute(ctx context.Context, id, sessionID, system, input strin
 		return // stopped: Stop has set the status, and nothing is stored
 	}
 	if err := r.o.History.AppendNative(ctx, sessionID, rows, r.o.MaxMessages, r.o.DropTo); err != nil {
-		r.endLocked(id, hermes.Run{Status: hermes.StatusFailed, Error: "storing history: " + err.Error()})
+		r.endLocked(id, agent.Run{Status: agent.StatusFailed, Error: "storing history: " + err.Error()})
 		return
 	}
-	r.endLocked(id, hermes.Run{Status: hermes.StatusCompleted, Output: ans.Content, Partial: ans.FinishReason == "length"})
+	r.endLocked(id, agent.Run{Status: agent.StatusCompleted, Output: ans.Content, Partial: ans.FinishReason == "length"})
 }
 
 // tracedTool runs callTool inside a tool span. Delegate links the task it
@@ -255,9 +257,9 @@ func (r *Runner) endSpan(span trace.Span, id string, rounds int) {
 	r.mu.Unlock()
 	span.SetAttributes(attribute.Int("native.rounds", rounds), attribute.String("roomd.run_status", st.Status))
 	switch st.Status {
-	case hermes.StatusCompleted:
+	case agent.StatusCompleted:
 		span.SetAttributes(attribute.String(tracing.OutputValue, st.Output), attribute.Bool("roomd.partial", st.Partial))
-	case hermes.StatusFailed:
+	case agent.StatusFailed:
 		tracing.Fail(span, st.Error, nil)
 	}
 	span.End()
@@ -265,7 +267,7 @@ func (r *Runner) endSpan(span trace.Span, id string, rounds int) {
 
 // withImageNotes is the stored form of a user message: its text and one
 // line per image it carried.
-func withImageNotes(input string, images []hermes.Image) string {
+func withImageNotes(input string, images []agent.Image) string {
 	if len(images) == 0 {
 		return input
 	}
@@ -288,10 +290,10 @@ func (r *Runner) fail(ctx context.Context, id string, err error) {
 		return // stopped
 	}
 	r.o.Log.Warn("native: run failed", "run", id, "err", err)
-	r.endLocked(id, hermes.Run{Status: hermes.StatusFailed, Error: err.Error()})
+	r.endLocked(id, agent.Run{Status: agent.StatusFailed, Error: err.Error()})
 }
 
-func (r *Runner) endLocked(id string, st hermes.Run) {
+func (r *Runner) endLocked(id string, st agent.Run) {
 	rn, ok := r.runs[id]
 	if !ok || rn.state.Status != StatusRunning {
 		return
@@ -312,19 +314,19 @@ func (r *Runner) sweep() {
 }
 
 // Status reports a run: running, then completed, failed or cancelled.
-func (r *Runner) Status(_ context.Context, runID string) (hermes.Run, error) {
+func (r *Runner) Status(_ context.Context, runID string) (agent.Run, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rn, ok := r.runs[runID]
 	if !ok {
-		return hermes.Run{}, fmt.Errorf("%w: %s", hermes.ErrRunNotFound, runID)
+		return agent.Run{}, fmt.Errorf("%w: %s", agent.ErrRunNotFound, runID)
 	}
 	return rn.state, nil
 }
 
 // Steer is always refused.
 func (r *Runner) Steer(context.Context, string, string) error {
-	return fmt.Errorf("%w: native runs take no steering", hermes.ErrSteerRefused)
+	return fmt.Errorf("%w: native runs take no steering", agent.ErrSteerRefused)
 }
 
 // Stop cancels a running run; it ends cancelled and stores nothing.
@@ -333,16 +335,16 @@ func (r *Runner) Stop(_ context.Context, runID string) error {
 	defer r.mu.Unlock()
 	rn, ok := r.runs[runID]
 	if !ok {
-		return fmt.Errorf("%w: %s", hermes.ErrRunNotFound, runID)
+		return fmt.Errorf("%w: %s", agent.ErrRunNotFound, runID)
 	}
 	if rn.state.Status == StatusRunning {
 		rn.cancel() // before endLocked, so the run's goroutine sees it stopped
-		r.endLocked(runID, hermes.Run{Status: hermes.StatusCancelled})
+		r.endLocked(runID, agent.Run{Status: agent.StatusCancelled})
 	}
 	return nil
 }
 
 // ResolveUnknown is never needed: no native run is ever unknown.
-func (r *Runner) ResolveUnknown(context.Context, hermes.Run) error {
+func (r *Runner) ResolveUnknown(context.Context, agent.Run) error {
 	return errors.New("native runs are never unknown")
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/hermes/hermestest"
 )
@@ -59,7 +60,7 @@ func TestStartWithImagesSendsContentParts(t *testing.T) {
 		io.WriteString(w, `{"run_id":"run_1"}`)
 	}))
 	defer srv.Close()
-	img := hermes.Image{Label: "Image from Alex (cat.png):", MIME: "image/png", Data: []byte{1, 2, 3}}
+	img := agent.Image{Label: "Image from Alex (cat.png):", MIME: "image/png", Data: []byte{1, 2, 3}}
 	if _, err := hermes.New(srv.URL, "k", "").Start(context.Background(), "s", "sys", "look", img); err != nil {
 		t.Fatal(err)
 	}
@@ -83,29 +84,29 @@ func TestStartWithImagesSendsContentParts(t *testing.T) {
 func TestRunReply(t *testing.T) {
 	tests := []struct {
 		name       string
-		run        hermes.Run
+		run        agent.Run
 		wantText   string
 		wantSilent bool
 		wantErr    bool
 	}{
-		{"normal", hermes.Run{Status: "completed", Output: "  Sure.  "}, "Sure.", false, false},
-		{"[SILENT]", hermes.Run{Status: "completed", Output: "[SILENT]"}, "", true, false},
-		{"NO_REPLY", hermes.Run{Status: "completed", Output: "NO_REPLY"}, "", true, false},
-		{"empty output", hermes.Run{Status: "completed"}, "", true, false},
-		{"word silent inside a sentence is speech", hermes.Run{Status: "completed", Output: "I'll stay silent on that."}, "I'll stay silent on that.", false, false},
-		{"failed", hermes.Run{Status: "failed", Error: "boom"}, "", false, true},
-		{"failed with no output", hermes.Run{Status: "failed"}, "", false, true},
-		{"partial turn still posted", hermes.Run{Status: "failed", Output: "Half an ans", Partial: true}, "Half an ans", false, false},
-		{"iteration budget: output, no error", hermes.Run{Status: "failed", Output: "Got this far.", TurnExitReason: "max_iterations"}, "Got this far.", false, false},
-		{"cancelled", hermes.Run{Status: "cancelled"}, "", false, true},
-		{"interrupted", hermes.Run{Status: "interrupted"}, "", false, true},
-		{"unknown", hermes.Run{Status: "unknown"}, "", false, true},
+		{"normal", agent.Run{Status: "completed", Output: "  Sure.  "}, "Sure.", false, false},
+		{"[SILENT]", agent.Run{Status: "completed", Output: "[SILENT]"}, "", true, false},
+		{"NO_REPLY", agent.Run{Status: "completed", Output: "NO_REPLY"}, "", true, false},
+		{"empty output", agent.Run{Status: "completed"}, "", true, false},
+		{"word silent inside a sentence is speech", agent.Run{Status: "completed", Output: "I'll stay silent on that."}, "I'll stay silent on that.", false, false},
+		{"failed", agent.Run{Status: "failed", Error: "boom"}, "", false, true},
+		{"failed with no output", agent.Run{Status: "failed"}, "", false, true},
+		{"partial turn still posted", agent.Run{Status: "failed", Output: "Half an ans", Partial: true}, "Half an ans", false, false},
+		{"iteration budget: output, no error", agent.Run{Status: "failed", Output: "Got this far.", TurnExitReason: "max_iterations"}, "Got this far.", false, false},
+		{"cancelled", agent.Run{Status: "cancelled"}, "", false, true},
+		{"interrupted", agent.Run{Status: "interrupted"}, "", false, true},
+		{"unknown", agent.Run{Status: "unknown"}, "", false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r, err := tt.run.Reply()
 			if tt.wantErr {
-				if !errors.Is(err, hermes.ErrNoReply) {
+				if !errors.Is(err, agent.ErrNoReply) {
 					t.Fatalf("want ErrNoReply, got %v", err)
 				}
 				return
@@ -134,7 +135,7 @@ func TestStartErrors(t *testing.T) {
 				io.WriteString(w, tt.body)
 			}))
 			defer srv.Close()
-			if _, err := hermes.New(srv.URL, "k", "").Start(context.Background(), "s", "sys", "d"); !errors.Is(err, hermes.ErrNoReply) {
+			if _, err := hermes.New(srv.URL, "k", "").Start(context.Background(), "s", "sys", "d"); !errors.Is(err, agent.ErrNoReply) {
 				t.Fatalf("want ErrNoReply, got %v", err)
 			}
 		})
@@ -208,16 +209,16 @@ func TestStatusSteerStop(t *testing.T) {
 	if run.Output != "done" || run.PendingSteer != `<msg from="Alex">also blue</msg>` {
 		t.Fatalf("run %+v", run)
 	}
-	if err := c.Steer(ctx, id, "late"); !errors.Is(err, hermes.ErrSteerRefused) {
+	if err := c.Steer(ctx, id, "late"); !errors.Is(err, agent.ErrSteerRefused) {
 		t.Fatalf("steer on a finished run: %v", err)
 	}
 	if err := c.Stop(ctx, id); err != nil {
 		t.Fatalf("stop on a finished run: %v", err)
 	}
-	if _, err := c.Status(ctx, "run_nope"); !errors.Is(err, hermes.ErrRunNotFound) {
+	if _, err := c.Status(ctx, "run_nope"); !errors.Is(err, agent.ErrRunNotFound) {
 		t.Fatalf("unknown run id: %v", err)
 	}
-	if err := c.ResolveUnknown(ctx, hermes.Run{ID: id, AdmissionID: "adm", ExecutionGeneration: 1}); err != nil {
+	if err := c.ResolveUnknown(ctx, agent.Run{ID: id, AdmissionID: "adm", ExecutionGeneration: 1}); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -726,7 +726,8 @@ internal/router       LLM router (a turns.Decider that falls back to the rules)
 internal/commands     !reset, !explain and !continue parsing
 internal/checkin      check-in schedule: quiet hours, jitter, the opener's instruction
 internal/media        inline images and MEDIA: tags out of replies; long-text splitting
-internal/hermes       Runs API client (start, poll, steer, stop); hermestest is a fake server
+internal/agent        the backend contract: Run, Reply, Image, Backend, the error sentinels
+internal/hermes       backend hermes: Runs API client (start, poll, steer, stop); hermestest is a fake server
 internal/native       backend native: model client, system message, session history, the tool loop; nativetest is a fake endpoint
 internal/tasks        delegated tasks: worker runs, polling, recovery after a restart, notices
 internal/hindsight    Hindsight HTTP client (recall, retain, banks)
@@ -734,6 +735,12 @@ internal/memory       recall block and once-per-conversation retain
 internal/room         the orchestrator: one worker per room, the turn chain, background runs, check-ins
 internal/tracing      OTLP export and OpenInference attribute names; tracingtest is a fake collector
 ```
+
+depguard in `.golangci.yml` keeps the layers apart: `agent`, `native`,
+`hermes`, `tools` and `tasks` import nothing from the room layer
+(`matrixio`, `room`, `router`, `turns`, `roster`, `checkin`), `native` and
+`hermes` do not import each other, and `agent` imports nothing from roomd
+but `silence` and `tracing`.
 
 ## License
 

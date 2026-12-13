@@ -36,8 +36,8 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/contextbuild"
-	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 )
 
@@ -67,12 +67,13 @@ func MetaFrom(ctx context.Context) (RunMeta, bool) {
 	return m, ok
 }
 
-// Runner starts and follows runs on one worker (hermes.Client implements it).
+// Runner starts and follows runs on one worker: agent.Backend without
+// steering, which tasks never use (hermes.Client implements it).
 type Runner interface {
-	Start(ctx context.Context, sessionID, instructions, input string, images ...hermes.Image) (string, error)
-	Status(ctx context.Context, runID string) (hermes.Run, error)
+	Start(ctx context.Context, sessionID, instructions, input string, images ...agent.Image) (string, error)
+	Status(ctx context.Context, runID string) (agent.Run, error)
 	Stop(ctx context.Context, runID string) error
-	ResolveUnknown(ctx context.Context, run hermes.Run) error
+	ResolveUnknown(ctx context.Context, run agent.Run) error
 }
 
 // Worker is one configured worker.
@@ -407,7 +408,7 @@ func (m *Manager) poll(ctx context.Context, t transcript.Task, w Worker) {
 		} else if err != nil && ctx.Err() == nil {
 			m.pollEvent(t.ID, "", err)
 		}
-		if errors.Is(err, hermes.ErrRunNotFound) {
+		if errors.Is(err, agent.ErrRunNotFound) {
 			m.end(ctx, t, transcript.TaskLost, "the worker no longer knows this run (it probably restarted)")
 			return
 		}
@@ -421,7 +422,7 @@ func (m *Manager) poll(ctx context.Context, t transcript.Task, w Worker) {
 			continue
 		}
 		status, result := outcome(run)
-		if run.Status == hermes.StatusUnknown {
+		if run.Status == agent.StatusUnknown {
 			c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			if err := w.Runner.ResolveUnknown(c, run); err != nil {
 				log.Warn("task: resolving a run with an unknown outcome", "err", err)
@@ -438,11 +439,11 @@ func (m *Manager) poll(ctx context.Context, t transcript.Task, w Worker) {
 const needsInputPrefix = "NEEDS_INPUT:"
 
 // outcome maps an ended worker run to the task's status and result.
-func outcome(run hermes.Run) (status, result string) {
+func outcome(run agent.Run) (status, result string) {
 	switch run.Status {
-	case hermes.StatusInterrupted, hermes.StatusUnknown:
+	case agent.StatusInterrupted, agent.StatusUnknown:
 		return transcript.TaskLost, "the worker was interrupted (it restarted) before it finished"
-	case hermes.StatusCancelled:
+	case agent.StatusCancelled:
 		return transcript.TaskFailed, "the worker run was cancelled"
 	}
 	reply, err := run.Reply()

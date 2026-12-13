@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ziliding/hermes-roomd/internal/hermes"
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/native/nativetest"
 	"github.com/ziliding/hermes-roomd/internal/tasks"
 	"github.com/ziliding/hermes-roomd/internal/tracing"
@@ -31,7 +31,7 @@ func TestRunSpans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := wait(t, r, id); st.Status != hermes.StatusCompleted {
+	if st := wait(t, r, id); st.Status != agent.StatusCompleted {
 		t.Fatalf("run %+v", st)
 	}
 	turn.End()
