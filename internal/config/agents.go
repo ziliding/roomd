@@ -14,12 +14,18 @@ type API string
 const (
 	// APIChat is POST {base_url}/chat/completions, OpenAI-compatible.
 	APIChat API = "chat"
-	// APIResponses is the Responses API as Codex CLI sends it (phase 5).
+	// APIResponses is POST {base_url}/responses, the Responses API as Codex
+	// CLI sends it.
 	APIResponses API = "responses"
 )
 
-// AuthChatGPT signs in with a ChatGPT account instead of an API key (phase 5).
+// AuthChatGPT signs in with a ChatGPT account, kept in token_file, instead
+// of an API key.
 const AuthChatGPT = "chatgpt"
+
+// DefaultChatGPTBaseURL is base_url for a provider with auth: chatgpt: the
+// ChatGPT backend Codex CLI talks to.
+const DefaultChatGPTBaseURL = "https://chatgpt.com/backend-api/codex"
 
 // Provider is one named model endpoint that native agents call.
 type Provider struct {
@@ -27,8 +33,11 @@ type Provider struct {
 	API     API    `yaml:"api"` // default chat
 	BaseURL string `yaml:"base_url"`
 	KeyEnv  string `yaml:"key_env"`
-	// Auth and TokenFile are parsed and validated; using them fails at
-	// startup until phase 5.
+	// Auth chatgpt signs in with the ChatGPT account whose OAuth tokens
+	// TokenFile holds (relative to the config file): the auth.json that
+	// codex login writes. roomd refreshes the tokens and writes the file
+	// back; it is the one secret roomd reads from a file, since a refresh
+	// token changes when used.
 	Auth      string `yaml:"auth"`
 	TokenFile string `yaml:"token_file"`
 
@@ -125,7 +134,7 @@ func (a *Agent) workspace() bool { return len(a.WorkspaceTools()) > 0 }
 type Native struct {
 	Provider    string    `yaml:"provider"` // a key of providers
 	Model       string    `yaml:"model"`
-	Fallback    *Fallback `yaml:"fallback"`    // phase 5
+	Fallback    *Fallback `yaml:"fallback"`    // optional
 	PromptFile  string    `yaml:"prompt_file"` // relative to the config file
 	Temperature *float64  `yaml:"temperature"` // omitted from the request when unset
 	MaxTokens   int       `yaml:"max_tokens"`  // omitted from the request when 0
@@ -141,11 +150,14 @@ type Native struct {
 	P      *Provider `yaml:"-"` // the provider Provider names, set by validation
 }
 
-// Fallback is the provider and model a call goes to once when the primary
-// fails with a rate limit or an authentication error (phase 5).
+// Fallback is the provider and model a model call goes to once when the
+// primary fails with a rate limit (HTTP 429) or an authentication error.
+// The fallback has no fallback of its own.
 type Fallback struct {
 	Provider string `yaml:"provider"`
 	Model    string `yaml:"model"`
+
+	P *Provider `yaml:"-"` // the provider Provider names, set by validation
 }
 
 // NativeHistory bounds a native session's stored history. When a session
@@ -243,8 +255,14 @@ func (c *Config) HeadlessNames() []string {
 
 func (c *Config) applyAgentDefaults() {
 	for _, p := range c.Providers {
-		if p != nil && p.API == "" {
+		if p == nil {
+			continue
+		}
+		if p.API == "" {
 			p.API = APIChat
+		}
+		if p.Auth == AuthChatGPT && p.BaseURL == "" {
+			p.BaseURL = DefaultChatGPTBaseURL
 		}
 	}
 	for _, a := range c.Agents {
@@ -448,9 +466,7 @@ func (c *Config) validateProviders(lookupEnv func(string) (string, bool), fail f
 		}
 		p.Name = name
 		switch p.API {
-		case APIChat:
-		case APIResponses:
-			fail("%s", laterPhase(where, "api: responses", 5))
+		case APIChat, APIResponses:
 		default:
 			fail("%s.api %q must be chat or responses", where, p.API)
 		}
@@ -466,21 +482,17 @@ func (c *Config) validateProviders(lookupEnv func(string) (string, bool), fail f
 			if p.TokenFile == "" {
 				fail("%s: auth: %s needs token_file", where, AuthChatGPT)
 			}
-			fail("%s", laterPhase(where, "auth: "+AuthChatGPT, 5))
 		default:
 			fail("%s.auth %q must be %s or left out", where, p.Auth, AuthChatGPT)
+		}
+		if !isHTTPURL(p.BaseURL) {
+			fail("%s.base_url must be an http(s) URL", where)
 		}
 		if p.TokenFile != "" {
 			if p.KeyEnv != "" {
 				fail("%s: a provider with token_file has no key_env", where)
 			}
 			continue
-		}
-		if p.API != APIChat {
-			continue
-		}
-		if !isHTTPURL(p.BaseURL) {
-			fail("%s.base_url must be an http(s) URL", where)
 		}
 		p.Key = resolveEnv(lookupEnv, p.KeyEnv, where+".key_env", fail)
 	}
@@ -503,11 +515,15 @@ func (c *Config) validateNative(where string, n *Native, fail func(string, ...an
 	if fb := n.Fallback; fb != nil {
 		if p, ok := c.Providers[fb.Provider]; !ok || p == nil {
 			fail("%s.fallback.provider %q is not defined under providers", where, fb.Provider)
+		} else {
+			fb.P = p
 		}
 		if strings.TrimSpace(fb.Model) == "" {
 			fail("%s.fallback.model is required", where)
 		}
-		fail("%s", laterPhase(where+".fallback", "fallback", 5))
+		if fb.Provider == n.Provider && fb.Model == n.Model {
+			fail("%s.fallback names the agent's own provider and model; a fallback is another provider or model", where)
+		}
 	}
 	if strings.TrimSpace(n.PromptFile) == "" {
 		fail("%s.prompt_file is required", where)

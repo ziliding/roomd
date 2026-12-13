@@ -108,7 +108,8 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	defer store.Close()
 
 	keys := cfg.SeatedNames()
-	mgr, err := newTasks(cfg, store, log)
+	mods := &models{auths: map[string]*native.ChatGPTAuth{}, log: log}
+	mgr, err := newTasks(cfg, mods, store, log)
 	if err != nil {
 		return err
 	}
@@ -130,7 +131,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 			}
 		}
 		senders[k] = s
-		if runnerFor[k], err = newRunner(cfg, b, store, mgr, log); err != nil {
+		if runnerFor[k], err = newRunner(cfg, mods, b, store, mgr, log); err != nil {
 			return err
 		}
 	}
@@ -239,7 +240,7 @@ const nativeSessionTTL = 30 * 24 * time.Hour
 // workspace tools (and ask, when it has it). It exists even with no
 // headless agents, so tasks left running by a removed one still end (lost)
 // with a notice.
-func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) (*tasks.Manager, error) {
+func newTasks(cfg *config.Config, mods *models, store *transcript.Store, log *slog.Logger) (*tasks.Manager, error) {
 	d := cfg.Delegation
 	mgr := tasks.New(tasks.Options{Store: store, PollEvery: d.PollEvery,
 		InlineChars: d.ResultInlineChars, MaxChars: d.ResultMaxChars, MaxDepth: d.MaxDepth, Log: log})
@@ -247,7 +248,7 @@ func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) (*t
 		a := cfg.Agents[name]
 		w := tasks.Worker{Name: name, Description: a.Description, Instructions: a.Instructions, Timeout: a.Timeout}
 		if a.Backend == config.BackendNative {
-			r, err := newNative(cfg, a, a.Timeout, store, mgr, log)
+			r, err := newNative(cfg, mods, a, a.Timeout, store, mgr, log)
 			if err != nil {
 				return nil, err
 			}
@@ -261,21 +262,31 @@ func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) (*t
 }
 
 // newRunner returns the backend that writes a seated agent's replies.
-func newRunner(cfg *config.Config, a *config.Agent, store *transcript.Store, mgr *tasks.Manager, log *slog.Logger) (agent.Backend, error) {
+func newRunner(cfg *config.Config, mods *models, a *config.Agent, store *transcript.Store, mgr *tasks.Manager,
+	log *slog.Logger) (agent.Backend, error) {
 	if a.Backend != config.BackendNative {
 		return hermes.New(a.Hermes.BaseURL, a.Hermes.Key, a.Hermes.Model), nil
 	}
-	return newNative(cfg, a, cfg.HermesTimeout, store, mgr, log)
+	return newNative(cfg, mods, a, cfg.HermesTimeout, store, mgr, log)
 }
 
 // newNative returns a native agent's runner, with the delegation tools its
 // config lists (they call mgr). maxTimeout caps a bash call: the agent's
 // own timeout for a headless agent, hermes_timeout for a seated one.
-func newNative(cfg *config.Config, a *config.Agent, maxTimeout time.Duration, store *transcript.Store, mgr *tasks.Manager,
-	log *slog.Logger) (*native.Runner, error) {
+func newNative(cfg *config.Config, mods *models, a *config.Agent, maxTimeout time.Duration, store *transcript.Store,
+	mgr *tasks.Manager, log *slog.Logger) (*native.Runner, error) {
 	n := a.Native
-	c := native.NewClient(n.P.BaseURL, n.P.Key, n.Model)
-	c.Temperature, c.MaxTokens = n.Temperature, n.MaxTokens
+	c, err := mods.model(n.P, n.Model, n.Temperature, n.MaxTokens)
+	if err != nil {
+		return nil, fmt.Errorf("agents.%s.native: %w", a.Name, err)
+	}
+	if fb := n.Fallback; fb != nil {
+		second, err := mods.model(fb.P, fb.Model, n.Temperature, n.MaxTokens)
+		if err != nil {
+			return nil, fmt.Errorf("agents.%s.native.fallback: %w", a.Name, err)
+		}
+		c = &native.Fallback{Primary: c, Secondary: second, Log: log.With("bot", a.Name)}
+	}
 	var delegates []native.AgentInfo
 	for _, name := range a.DelegatesTo {
 		delegates = append(delegates, native.AgentInfo{Name: name, Description: cfg.Agents[name].Description})
@@ -304,6 +315,37 @@ func newNative(cfg *config.Config, a *config.Agent, maxTimeout time.Duration, st
 		o.Workspace = set
 	}
 	return native.New(o), nil
+}
+
+// models builds the model clients of native agents. Each provider with
+// auth: chatgpt has one ChatGPTAuth, shared by every agent that uses it,
+// so its token is refreshed by one caller at a time.
+type models struct {
+	auths map[string]*native.ChatGPTAuth
+	log   *slog.Logger
+}
+
+// model returns a client for model on provider p.
+func (m *models) model(p *config.Provider, model string, temperature *float64, maxTokens int) (native.Model, error) {
+	if p.API == config.APIChat {
+		c := native.NewClient(p.BaseURL, p.Key, model)
+		c.Temperature, c.MaxTokens = temperature, maxTokens
+		return c, nil
+	}
+	var auth *native.ChatGPTAuth
+	if p.Auth == config.AuthChatGPT {
+		if auth = m.auths[p.Name]; auth == nil {
+			var err error
+			if auth, err = native.LoadChatGPTAuth(p.TokenFile); err != nil {
+				return nil, fmt.Errorf("providers.%s: %w", p.Name, err)
+			}
+			auth.Log = m.log.With("provider", p.Name)
+			m.auths[p.Name] = auth
+		}
+	}
+	c := native.NewResponsesClient(p.BaseURL, p.Key, auth, model)
+	c.Temperature, c.MaxTokens = temperature, maxTokens
+	return c, nil
 }
 
 // buildRooms builds each room's cast, rules, turn engine and memory from the

@@ -45,17 +45,27 @@ rooms:                                   # room IDs from Room settings → Advan
     router: false                      # the turn rules decide here, so she answers every message; with router.enabled on, false is the only useful value (default: router.enabled)
 
 # Providers are the model endpoints that native agents, the router and the
-# summary model call, by name. Several can share one.
+# summary model call, by name. Several can share one. The router and the
+# summary model need api: chat.
 providers:
   main:
-    api: chat                                  # chat: POST {base_url}/chat/completions (default). responses: phase 5
-    base_url: https://api.example.com/v1       # OpenAI-compatible, including /v1
+    api: chat                                  # chat: POST {base_url}/chat/completions (default). responses: POST {base_url}/responses
+    base_url: https://api.example.com/v1       # including /v1
     key_env: ROOMD_MODEL_KEY
   cheap:                                       # e.g. a fast, cheap model host for the router
     base_url: https://api.venice.ai/api/v1
     key_env: ROOMD_ROUTER_API_KEY
-    # auth: chatgpt                            # phase 5: ChatGPT sign-in, with api: responses; roomd refuses it until then
-    # token_file: data/chatgpt-auth.json       # phase 5: with auth: chatgpt, instead of key_env
+  # openai:                                    # the Responses API with an API key
+  #   api: responses
+  #   base_url: https://api.openai.com/v1
+  #   key_env: ROOMD_OPENAI_KEY
+  # chatgpt:                                   # the Responses API on a ChatGPT subscription, as Codex CLI uses it
+  #   api: responses                           # required with auth: chatgpt
+  #   auth: chatgpt                            # sign in with ChatGPT instead of key_env
+  #   token_file: data/chatgpt-auth.json       # the auth.json from codex login, relative to this file; roomd refreshes it in place (mode 0600).
+  #                                            # The one secret not in an env var. Never deployed: make it once on the host (README: Providers and ChatGPT sign-in).
+  #                                            # One provider per file.
+  #   # base_url: https://chatgpt.com/backend-api/codex   # the default with auth: chatgpt
 
 # Agents are every model-driven participant. An agent with a seat holds a
 # Matrix account and talks in the rooms whose bots list names it. An agent
@@ -97,7 +107,8 @@ agents:
       #   max_messages: 60
       #   drop_to: 30
       # max_tool_rounds: 4                     # model calls per turn, tool rounds included (default 4 with a seat)
-      # fallback: {provider: main, model: "<model id>"}   # phase 5: used once when a call is rate-limited; roomd refuses it until then
+      # fallback: {provider: main, model: "<model id>"}   # optional: a call that fails with a rate limit (429, quota) or an auth error (401, 403, a token
+                                               # that cannot be refreshed) goes once to this provider and model; the next call tries the primary again
     tools: [delegate, get_delegate_result, cancel_delegate]   # the three go together; leave out for an agent that only chats
                                                # add ask to hand over quick work and wait for the report as the tool result
                                                # (her turn stays open while it runs; past background_after it moves to the background)

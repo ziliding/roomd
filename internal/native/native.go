@@ -1,6 +1,6 @@
 // Package native is the backend of an agent that roomd runs itself: it
-// calls an OpenAI-compatible model directly, builds the system message and
-// keeps the session history, in place of a Hermes profile.
+// calls a model directly, builds the system message and keeps the session
+// history, in place of a Hermes profile.
 //
 // Runner implements agent.Backend, so a native agent is driven exactly like
 // a Hermes one: Start returns a run id at once, the run goes on in a
@@ -34,9 +34,18 @@
 //     carries the Runner's start time, so after a restart Status reports
 //     every earlier run as not found (agent.ErrRunNotFound), and a task that
 //     was following one becomes lost.
+//   - A run calls its model through Model: Client for a provider with
+//     api: chat (/chat/completions), ResponsesClient for api: responses
+//     (the Responses API, with an API key or a ChatGPT sign-in kept in a
+//     token file, ChatGPTAuth). The session history is stored in one shape,
+//     the chat messages, so either client continues any session. With a
+//     fallback configured, Model is a Fallback: a call that fails with a
+//     rate limit or an authentication error goes once to the fallback
+//     provider and model, and the next call tries the primary again.
 //   - A run is a native.run span under the span on Start's context, with
 //     one llm span per model call and one tool span per tool call (see
-//     internal/tracing). Delegate links its task to the tool span; an ask
+//     internal/tracing); a call sent to a fallback records roomd.fallback=true
+//     on its llm span. Delegate links its task to the tool span; an ask
 //     task's span is the tool span's child.
 package native
 
@@ -74,7 +83,7 @@ type History interface {
 
 // Options configure a Runner.
 type Options struct {
-	Client      *Client
+	Client      Model // Client, ResponsesClient or Fallback
 	History     History
 	Persona     string // the start of the system message
 	Vision      bool   // images are attached to the model call
@@ -199,6 +208,7 @@ func (r *Runner) execute(ctx context.Context, id, sessionID, system, input strin
 		attribute.String(tracing.InputValue, withImageNotes(input, images))))
 	rounds := 0
 	defer func() { r.endSpan(span, id, rounds) }()
+	ctx = withSession(ctx, sessionID)
 	meta, haveMeta := tasks.MetaFrom(ctx)
 	stored, err := r.o.History.NativeHistory(ctx, sessionID)
 	if err != nil {

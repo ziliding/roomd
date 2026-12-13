@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -149,6 +151,12 @@ func TestAgentsRejects(t *testing.T) {
 		{"fallback to undefined provider", r("prompt_file: personas/eve.md}", "prompt_file: personas/eve.md, fallback: {provider: other, model: m}}"),
 			`fallback.provider "other" is not defined`},
 		{"fallback without model", r("prompt_file: personas/eve.md}", "prompt_file: personas/eve.md, fallback: {provider: main}}"), "fallback.model is required"},
+		{"fallback to itself", r("prompt_file: personas/eve.md}", "prompt_file: personas/eve.md, fallback: {provider: main, model: flash}}"),
+			"agents.eve.native.fallback names the agent's own provider and model"},
+		{"responses api without key", r(", key_env: K_MAIN}", ", api: responses}"), "providers.main.key_env is required"},
+		{"chatgpt auth with bad base url", r("  main: {base_url: \"https://api.example.com/v1\", key_env: K_MAIN}", "  main: {api: responses, auth: chatgpt, token_file: t.json, base_url: chatgpt.com}"),
+			"providers.main.base_url must be an http(s) URL"},
+		{"router on a responses provider", r("  main: {", "  main: {api: responses, ") + "router: {enabled: true, provider: main, model: m}\n", `router.provider "main" must use api: chat`},
 		// delegation
 		{"max depth 1", agentsBase + "delegation: {max_depth: 1}\n", "delegation.max_depth must be at least 2"},
 		{"inline over max", agentsBase + "delegation: {result_inline_chars: 9000}\n", "result_inline_chars <= result_max_chars"},
@@ -159,11 +167,6 @@ func TestAgentsRejects(t *testing.T) {
 			"agents.general.tools: read, bash need exec"},
 		{"ask cycle", r(genHermes, "    backend: native\n    native: {provider: main, model: m, prompt_file: p.md}\n    tools: [ask]\n    delegates_to: [general]\n"),
 			"delegates_to forms a cycle: general → general"},
-		{"responses api", r("  main: {", "  main: {api: responses, "), "providers.main: api: responses arrives in phase 5"},
-		{"chatgpt auth", r("  main: {base_url: \"https://api.example.com/v1\", key_env: K_MAIN}", "  main: {api: responses, auth: chatgpt, token_file: t.json}"),
-			"providers.main: auth: chatgpt arrives in phase 5"},
-		{"fallback", r("prompt_file: personas/eve.md}", "prompt_file: personas/eve.md, fallback: {provider: main, model: m}}"),
-			"agents.eve.native.fallback: fallback arrives in phase 5"},
 		{"seated target", strings.Replace(r(eveTargets, "    delegates_to: [ada]\n"), "    display: Ada\n", "    display: Ada\n    description: Ada.\n", 1),
 			"agents.ada: delegating to a seated agent arrives in phase 6"},
 		{"instructions on a seated agent", r("    display: Ada\n", "    display: Ada\n    instructions_file: rules/worker.md\n"),
@@ -176,6 +179,33 @@ func TestAgentsRejects(t *testing.T) {
 				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// A provider may use the Responses API with an API key or with a ChatGPT
+// sign-in, whose base_url defaults to the ChatGPT backend; an agent's
+// fallback names another provider and model.
+func TestResponsesProviders(t *testing.T) {
+	yaml := strings.Replace(agentsBase, "  main: {base_url: \"https://api.example.com/v1\", key_env: K_MAIN}\n",
+		"  main: {base_url: \"https://api.example.com/v1\", key_env: K_MAIN}\n"+
+			"  openai: {api: responses, base_url: \"https://api.example.com/v1\", key_env: K_MAIN}\n"+
+			"  chatgpt: {api: responses, auth: chatgpt, token_file: data/chatgpt-auth.json}\n", 1)
+	yaml = strings.Replace(yaml, "native: {provider: main, model: flash, prompt_file: personas/eve.md}",
+		"native: {provider: chatgpt, model: big, prompt_file: personas/eve.md, fallback: {provider: main, model: flash}}", 1)
+	c, err := Parse([]byte(yaml), env(agentsEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpt, oai := c.Providers["chatgpt"], c.Providers["openai"]
+	if gpt.API != APIResponses || gpt.BaseURL != DefaultChatGPTBaseURL || gpt.Key != "" || gpt.TokenFile != "data/chatgpt-auth.json" {
+		t.Fatalf("chatgpt provider %+v", gpt)
+	}
+	if oai.API != APIResponses || oai.Key != "km" {
+		t.Fatalf("openai provider %+v", oai)
+	}
+	n := c.Agents["eve"].Native
+	if n.P != gpt || n.Fallback == nil || n.Fallback.P != c.Providers["main"] || n.Fallback.Model != "flash" {
+		t.Fatalf("eve native %+v fallback %+v", n, n.Fallback)
 	}
 }
 
@@ -284,5 +314,77 @@ func TestRouterAndSummaryProviders(t *testing.T) {
 				t.Fatalf("err %v, want it to mention %q", err, tt.want)
 			}
 		})
+	}
+}
+
+// Load resolves token_file against the config's folder and refuses two
+// providers on one token file.
+func TestTokenFileIsRelativeToConfig(t *testing.T) {
+	for k, v := range agentsEnv {
+		t.Setenv(k, v)
+	}
+	dir := t.TempDir()
+	for name, body := range map[string]string{"rules/rules.md": "rules", "rules/worker.md": "work", "personas/eve.md": "You are Eve."} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func(providers string) (*Config, error) {
+		yaml := strings.Replace(agentsBase, "  main: {base_url: \"https://api.example.com/v1\", key_env: K_MAIN}\n",
+			"  main: {base_url: \"https://api.example.com/v1\", key_env: K_MAIN}\n"+providers, 1)
+		path := filepath.Join(dir, "roomd.yaml")
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	c, err := load("  chatgpt: {api: responses, auth: chatgpt, token_file: data/auth.json}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Providers["chatgpt"].TokenFile; got != filepath.Join(dir, "data/auth.json") {
+		t.Fatalf("token_file %q", got)
+	}
+	_, err = load("  a: {api: responses, auth: chatgpt, token_file: data/auth.json}\n" +
+		"  b: {api: responses, auth: chatgpt, token_file: " + filepath.Join(dir, "data/auth.json") + "}\n")
+	if err == nil || !strings.Contains(err.Error(), "providers.b.token_file") || !strings.Contains(err.Error(), "providers.a's") {
+		t.Fatalf("shared token file: err = %v", err)
+	}
+}
+
+// The commented openai and chatgpt providers in the example load, and an
+// agent may name them with a fallback.
+func TestExampleResponsesProvidersLoad(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/roomd.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	start, end := strings.Index(s, "  # openai:"), strings.Index(s, "\n# Agents are")
+	if start < 0 || end < start {
+		t.Fatal("the example no longer has commented openai and chatgpt providers")
+	}
+	var lines []string
+	for _, line := range strings.Split(s[start:end], "\n") {
+		lines = append(lines, "  "+strings.TrimPrefix(line, "  # "))
+	}
+	edited := s[:start] + strings.Join(lines, "\n") + s[end:]
+	edited = strings.Replace(edited, "      # fallback: {provider: main,", "      fallback: {provider: openai,", 1)
+	edited = strings.Replace(edited, "      provider: main                           # a key of providers", "      provider: chatgpt", 1)
+	path := filepath.Join(t.TempDir(), "roomd.example.yaml")
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ROOMD_OPENAI_KEY", "ok")
+	c, dir := loadExample(t, path)
+	gpt := c.Providers["chatgpt"]
+	if gpt == nil || gpt.Auth != AuthChatGPT || gpt.TokenFile != filepath.Join(dir, "data/chatgpt-auth.json") || gpt.BaseURL != DefaultChatGPTBaseURL {
+		t.Fatalf("chatgpt provider %+v", gpt)
+	}
+	if n := c.Agents["eve"].Native; n.P != gpt || n.Fallback == nil || n.Fallback.P != c.Providers["openai"] {
+		t.Fatalf("eve native %+v", n)
 	}
 }

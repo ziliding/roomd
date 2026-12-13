@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,7 +21,8 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/tracing"
 )
 
-// Client calls one model on an OpenAI-compatible /chat/completions endpoint.
+// Client calls one model on an OpenAI-compatible /chat/completions endpoint
+// (a provider with api: chat).
 type Client struct {
 	BaseURL     string // including /v1; /chat/completions is appended
 	APIKey      string
@@ -144,14 +146,95 @@ type Answer struct {
 
 var thinkRe = regexp.MustCompile(`(?is)<think>.*?</think>`)
 
+// Model is one model endpoint as a run calls it: Client (api: chat),
+// ResponsesClient (api: responses), or a Fallback over two of them.
+type Model interface {
+	Chat(ctx context.Context, msgs []Message, tools []Tool) (Answer, error)
+}
+
+// APIError is a model endpoint's refusal: an HTTP status other than 200, or
+// a failure the Responses API reports inside its event stream (Status 0).
+type APIError struct {
+	Status int
+	Code   string // the error code the body names, when it names one
+	Msg    string // the body or message, cut to 300 bytes
+}
+
+func (e *APIError) Error() string {
+	if e.Status == 0 {
+		return "model error " + e.Code + ": " + e.Msg
+	}
+	return fmt.Sprintf("HTTP %d: %s", e.Status, e.Msg)
+}
+
+// ErrAuth marks a call that failed before it was sent because the
+// provider's credentials could not be had (a ChatGPT token that could not
+// be refreshed).
+var ErrAuth = errors.New("authentication failed")
+
+// rateLimitCodes are the error codes that mean the account has no quota
+// left, whatever the HTTP status.
+var rateLimitCodes = []string{"rate_limit_exceeded", "usage_limit_reached", "usage_not_included", "insufficient_quota"}
+
+// Retryable reports whether err is a rate limit (HTTP 429 or a quota error
+// code) or an authentication error (HTTP 401 or 403, or ErrAuth): the
+// errors on which a Fallback sends the call to its second model.
+func Retryable(err error) bool {
+	if errors.Is(err, ErrAuth) {
+		return true
+	}
+	var ae *APIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	switch ae.Status {
+	case http.StatusTooManyRequests, http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	}
+	return slices.Contains(rateLimitCodes, ae.Code)
+}
+
+// apiError reads an error body: an OpenAI-style {"error": {"code", "type",
+// "message"}} names its code, anything else is kept as text.
+func apiError(status int, raw []byte) *APIError {
+	e := &APIError{Status: status, Msg: truncate(strings.TrimSpace(string(raw)), 300)}
+	var body struct {
+		Error *struct {
+			Code    any    `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &body) == nil && body.Error != nil {
+		if c, ok := body.Error.Code.(string); ok && c != "" {
+			e.Code = c
+		} else {
+			e.Code = body.Error.Type
+		}
+	}
+	return e
+}
+
+type fallbackKey struct{}
+
 // Chat sends msgs, offering tools (none: a plain chat call), and returns the
 // first choice. Any error means the call produced nothing usable. Each call
 // is an llm span: the messages sent (images as one-line notes), the answer,
 // the model and the token counts.
 func (c *Client) Chat(ctx context.Context, msgs []Message, tools []Tool) (Answer, error) {
+	return traceCall(ctx, c.Model, msgs, tools, c.chat)
+}
+
+// traceCall runs call inside an llm span. A call a Fallback makes to its
+// second model records roomd.fallback=true.
+func traceCall(ctx context.Context, model string, msgs []Message, tools []Tool,
+	call func(context.Context, []Message, []Tool) (Answer, error)) (Answer, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "llm", trace.WithAttributes(
-		tracing.Kind(tracing.KindLLM), attribute.String(tracing.LLMModelName, c.Model)))
+		tracing.Kind(tracing.KindLLM), attribute.String(tracing.LLMModelName, model)))
 	defer span.End()
+	if fb, _ := ctx.Value(fallbackKey{}).(bool); fb {
+		span.SetAttributes(attribute.Bool("roomd.fallback", true))
+	}
 	in := make([]tracing.Message, len(msgs))
 	for i, m := range msgs {
 		in[i] = traceMessage(m)
@@ -160,7 +243,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, tools []Tool) (Answer
 	for i, t := range tools {
 		span.SetAttributes(attribute.String(fmt.Sprintf("%s.%d.tool.name", tracing.LLMTools, i), t.Function.Name))
 	}
-	ans, err := c.chat(ctx, msgs, tools)
+	ans, err := call(ctx, msgs, tools)
 	if err != nil {
 		tracing.Fail(span, "", err)
 		return ans, err
@@ -208,7 +291,7 @@ func (c *Client) chat(ctx context.Context, msgs []Message, tools []Tool) (Answer
 		return Answer{}, fmt.Errorf("reading response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return Answer{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 300))
+		return Answer{}, apiError(resp.StatusCode, raw)
 	}
 	var cr chatResponse
 	if err := json.Unmarshal(raw, &cr); err != nil {

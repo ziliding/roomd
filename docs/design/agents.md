@@ -1,8 +1,8 @@
 # Agents: one kind of bot, with or without a room seat
 
 Status: phases 1 (`internal/agent`, the depguard rules), 2 (one config
-shape), 3 (headless native agents, `internal/tools`) and 4 (sessions and
-`ask`) are done. It builds on
+shape), 3 (headless native agents, `internal/tools`), 4 (sessions and
+`ask`) and 5 (the Responses API, ChatGPT sign-in, `fallback`) are done. It builds on
 `docs/design/native-backend.md` (phases 1 to 4 done) and replaces its
 `workers` block and its v1 non-goal "Replacing Hermes for the workers".
 
@@ -352,7 +352,7 @@ nothing (for `ask`, whose caller's run ended with the restart).
 - `api: chat` is today's client (`/chat/completions`).
 - `api: responses` is a second client for the Responses API, as Codex
   CLI sends it to the ChatGPT backend. Its request shape, headers and
-  endpoint are copied from Codex CLI's source when phase 5 starts.
+  endpoint follow Codex CLI's source (see phase 5 below).
 - `auth: chatgpt` reads the access token, refresh token and account id
   from `token_file`. Before a token expires, roomd refreshes it and writes
   the file back (write to a temporary file, then rename). One provider
@@ -533,6 +533,61 @@ Done, with these decisions beyond the text above:
 refresh, `fallback`. Tests against a fake Responses server and a fake
 token endpoint: refresh before expiry rewrites the file; a 429 goes to
 the fallback once.
+
+Done, with these decisions beyond the text above:
+
+- The OAuth details come from the open-source Codex CLI (`codex-rs/login`,
+  `codex-rs/codex-api`), read in December 2026: refresh at
+  `https://auth.openai.com/oauth/token` with a JSON body `{client_id,
+  grant_type: refresh_token, refresh_token}` and client id
+  `app_EMoamEEZ73f0CkXaXp7hrann`; requests to
+  `https://chatgpt.com/backend-api/codex/responses` (the default
+  `base_url` with `auth: chatgpt`) with `Authorization: Bearer`,
+  `ChatGPT-Account-ID`, `OpenAI-Beta: responses=experimental` and
+  `originator: roomd`. pi's implementation was read as a second reference.
+  No code or text was copied from either, so no licence notice is needed.
+- `token_file` is Codex CLI's `auth.json` as it is, so `codex login` makes
+  it with no conversion. The access token's expiry and the account id
+  come from its JWT claims (`exp`, `https://api.openai.com/auth` →
+  `chatgpt_account_id`) when `tokens.account_id` is absent. roomd refreshes
+  5 minutes before expiry (Codex's window) and after a 401, then sends the
+  call once more. When a refresh fails while the old token is still valid,
+  the old token is used. The file is rewritten with every key it had, plus
+  `last_refresh`; a file replaced on disk is read again on the next call.
+  Refresh errors name the endpoint's error code, never its body, which may
+  echo a token.
+- One `ChatGPTAuth` per provider, shared by every agent on it; two
+  providers naming the same `token_file` fail at startup. A missing token
+  file or one without a refresh token fails at startup (not in `-check`,
+  which runs where the file does not live). The deploy never copies the
+  file: the host's copy is the live one.
+- One Responses client serves both `auth: chatgpt` and an API key
+  (`key_env`, `base_url` required). It always streams and sends `store:
+  false`, because the ChatGPT backend requires both, and reads the final
+  `response.completed` event, with the output of the
+  `response.output_item.done` events. The system message is a developer
+  message at the start of `input`, not `instructions`, as Codex CLI and pi
+  send it, so the prefix stays cacheable. The run's session id is
+  `prompt_cache_key`. Reasoning items are not requested or kept between
+  calls: the stored history stays in the chat shape, so a session moves
+  between `api: chat` and `api: responses` (and to a fallback on another
+  API) unchanged.
+- `fallback` stays on the agent's `native` block as `{provider, model}`, as
+  the configuration above has it, since a model id belongs to one provider.
+  It is one hop: the fallback has no fallback, so the only cycle possible
+  is a fallback to the agent's own provider and model, which validation
+  refuses. A fallback to the same provider with another model is allowed
+  (it helps with a per-model rate limit, not with an auth error).
+- Fallback triggers: HTTP 429, 401 and 403; an error code
+  `rate_limit_exceeded`, `usage_limit_reached`, `usage_not_included` or
+  `insufficient_quota` with any status or inside the event stream
+  (`response.failed`); and a token that cannot be refreshed (`ErrAuth`).
+  A call cancelled by Stop is not retried. The fallback call's `llm` span
+  has `roomd.fallback=true`; both spans are recorded.
+- `native.Model` is the interface a run calls: `Client` (chat),
+  `ResponsesClient` and `Fallback`. The fakes are
+  `internal/native/responsestest`: the Responses API as an event stream,
+  and the token endpoint.
 
 **6. Delegating to seated agents.** A seated agent as a `delegates_to`
 target, working in a task session with its persona and a task harness

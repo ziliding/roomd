@@ -34,7 +34,10 @@ every config key; its "Development" section maps the packages.
   characters Ada, Cleo, Bram, Dex and Eve, and hosts and models are
   placeholders.
 - Secrets reach roomd only through environment variables named by the
-  config's `*_env` keys.
+  config's `*_env` keys. The one exception is a provider's `token_file`
+  (`auth: chatgpt`): roomd rewrites it when it refreshes the OAuth token,
+  so it is a file on the host (`deploy/data/`, git-ignored), never in an
+  env var, and never copied by the deploy.
 - `mise run deploy` restarts the bots on the homelab. Run it when the user
   asks for a deploy.
 

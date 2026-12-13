@@ -1,6 +1,9 @@
 // Package config loads roomd's YAML config into typed structs and validates
 // it at startup. Secrets are never in the file: it names environment
-// variables, and Load resolves them so a missing secret fails fast.
+// variables, and Load resolves them so a missing secret fails fast. The one
+// exception is a provider's token_file (auth: chatgpt), an OAuth token file
+// roomd rewrites when it refreshes the token: Load resolves its path, and
+// internal/native reads it at startup.
 //
 // Every model-driven participant is an agent (agents.go): one with a seat
 // is a bot in rooms, one without is headless and runs delegated tasks.
@@ -16,6 +19,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -424,8 +428,8 @@ const (
 var agentNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 
 // Load reads, defaults, resolves env secrets and validates the config at path.
-// Relative paths (state_db, encryption.store_dir, rules and persona files)
-// resolve against the config's directory.
+// Relative paths (state_db, encryption.store_dir, rules and persona files,
+// token_file) resolve against the config's directory.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -446,6 +450,20 @@ func Load(path string) (*Config, error) {
 		cfg.Router.LogFile = filepath.Join(dir, cfg.Router.LogFile)
 	}
 	var errs []error
+	tokenFiles := map[string]string{} // resolved token_file → provider
+	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
+		p := cfg.Providers[name]
+		if p == nil || p.TokenFile == "" {
+			continue
+		}
+		if !filepath.IsAbs(p.TokenFile) {
+			p.TokenFile = filepath.Join(dir, p.TokenFile)
+		}
+		if prev, dup := tokenFiles[p.TokenFile]; dup {
+			errs = append(errs, fmt.Errorf("providers.%s.token_file %s is also providers.%s's: one provider owns one token file, so two never refresh the same token", name, p.TokenFile, prev))
+		}
+		tokenFiles[p.TokenFile] = name
+	}
 	for _, name := range cfg.AgentNames() {
 		a := cfg.Agents[name]
 		if n := a.Native; n != nil {

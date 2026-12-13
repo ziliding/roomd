@@ -224,8 +224,8 @@ After a failed call the cursor stays put, so the same delta is offered again.
 ### Native bots
 
 A bot with `backend: native` has no Hermes profile. roomd calls its model
-through a provider (an OpenAI-compatible endpoint, under `providers:`) and
-keeps its session history itself, in `state_db`. The orchestrator drives it like any other bot: same turns,
+through a provider (an endpoint under `providers:`; see
+[Providers](#providers-and-chatgpt-sign-in)) and keeps its session history itself, in `state_db`. The orchestrator drives it like any other bot: same turns,
 delta, memory block and commands.
 
 - **System message:** the prompt file (`native.prompt_file`, the persona),
@@ -372,6 +372,70 @@ infinity`. The user that runs roomd needs to be able to run `docker exec`.
 
 The design, the probe results behind the tool prompt, and what comes next
 are in [docs/design/native-backend.md](docs/design/native-backend.md).
+
+#### Providers and ChatGPT sign-in
+
+A native agent's `native.provider` names an entry under `providers:`. Each
+provider speaks one API:
+
+- `api: chat` (the default) posts to `{base_url}/chat/completions`, any
+  OpenAI-compatible endpoint, with the key in `key_env`.
+- `api: responses` posts to `{base_url}/responses`, the OpenAI Responses
+  API, streamed and with `store: false`, as Codex CLI sends it. Use it with
+  `key_env` for an API key, or with `auth: chatgpt` to run on a ChatGPT
+  subscription.
+
+Seated and headless agents work the same on either API: the same tools,
+images, history, tracing and stop behaviour. The session history is kept
+in one shape, so an agent can move between providers and keep its
+sessions. The Responses client sends the system message as a developer
+message, keys the endpoint's prompt cache by the session, and keeps no
+reasoning items between calls. The router and the summary model take a
+provider with `api: chat` only.
+
+**ChatGPT sign-in** (`auth: chatgpt`): the provider's `token_file` holds
+the OAuth tokens of a ChatGPT login, the `auth.json` that Codex CLI's
+`codex login` writes. Requests go to `base_url` (default
+`https://chatgpt.com/backend-api/codex`) with the access token and the
+account id. roomd refreshes the access token at OpenAI's token endpoint
+when it expires within 5 minutes, and after a 401, and writes the file
+back in place (a temporary file, mode 0600, then a rename), keeping its
+other keys. A file replaced on disk is read again on the next call. Tokens
+are never logged.
+
+`token_file` is the one secret roomd reads from a file instead of an
+environment variable: the refresh token changes every time it is used, so
+roomd must be able to write it back. Make the file once, with a login of
+its own:
+
+```bash
+export CODEX_HOME=$(mktemp -d)   # a login separate from your own Codex CLI
+codex login -c cli_auth_credentials_store=file   # add --device-auth on a machine without a browser
+ssh homelab 'mkdir -p ~/.config/roomd/data'
+scp "$CODEX_HOME/auth.json" homelab:.config/roomd/data/chatgpt-auth.json
+rm -rf "$CODEX_HOME"
+```
+
+Then `token_file: data/chatgpt-auth.json` (relative to the config file).
+The deploy never copies this file: the copy on the host is the live one,
+and an older copy holds a spent refresh token. Two logins never share a
+file, and one provider owns one file (roomd refuses two providers on the
+same file), so no two refreshes spend the same token. When the refresh
+token is rejected (it expired, or was used elsewhere), calls fail with an
+error that says to sign in again; make a new file the same way.
+
+Running the bots on a ChatGPT subscription is not covered by a published
+OpenAI policy. roomd uses it for one person's self-hosted deployment;
+`fallback` keeps the agents running when it stops working.
+
+**Fallback:** `native.fallback: {provider, model}` names a second provider
+and model. When a call fails with a rate limit (HTTP 429, or a quota error
+code such as `usage_limit_reached`) or an authentication error (HTTP 401 or
+403, or a token that cannot be refreshed), roomd sends the same call once to
+the fallback. The next call tries the primary again. The fallback has no
+fallback of its own, and it may be the same provider with another model,
+but not the agent's own provider and model. Other errors fail the call as
+before. In traces, the fallback call's `llm` span has `roomd.fallback=true`.
 
 ### Commands
 
@@ -578,11 +642,14 @@ deploy/roomd.service        systemd user unit
   - `encryption`: `enabled`, `pickle_key_env`, `store_dir` (default
     `crypto`); see [Encrypted rooms](#encrypted-rooms-optional).
 - **`providers.<name>`:** a model endpoint that native agents name in
-  `native.provider`, and the router and the summary model in their
-  `provider`: `api` (`chat`, the default: `POST
-  {base_url}/chat/completions`), `base_url` (including `/v1`), `key_env`.
-  `api: responses`, `auth: chatgpt` and `token_file` are validated but
-  refused until phase 5 of [docs/design/agents.md](docs/design/agents.md).
+  `native.provider` and `native.fallback.provider`, and the router and the
+  summary model in their `provider`: `api` (`chat`, the default: `POST
+  {base_url}/chat/completions`; or `responses`: `POST
+  {base_url}/responses`), `base_url` (including `/v1`), `key_env`; or,
+  instead of `key_env`, `auth: chatgpt` with `token_file` (needs `api:
+  responses`; `base_url` defaults to `https://chatgpt.com/backend-api/codex`;
+  each provider its own file). See
+  [Providers and ChatGPT sign-in](#providers-and-chatgpt-sign-in).
 - **`agents.<name>`:** every bot and worker. Names match `[a-z][a-z0-9_]*`,
   because models write them in tool calls.
   - `seat` makes the agent a bot in rooms: `seat.mxid`,
@@ -606,8 +673,9 @@ deploy/roomd.service        systemd user unit
     `history.max_messages`, `history.drop_to`, `max_tool_rounds` (model
     calls per run, default 4 for a seated agent and 40 for a headless one).
     For a headless agent `prompt_file` is the start of its system message
-    (see [Headless native agents](#headless-native-agents)). `fallback` is
-    refused until phase 5.
+    (see [Headless native agents](#headless-native-agents)). `fallback`
+    (optional): `provider` and `model` that a call goes to once after a rate
+    limit or an authentication error.
   - `tools`: the roomd tools a native agent gets. `delegate`,
     `get_delegate_result` and `cancel_delegate`, listed together, on a
     seated agent; `ask` on any native agent, seated or headless (with
@@ -657,7 +725,9 @@ deploy/roomd.service        systemd user unit
     stronger model than the per-turn router.
 
 Secrets never go in the YAML: every `*_env` key names an environment
-variable. Relative paths resolve against the config file's folder.
+variable. The one exception is a ChatGPT sign-in's `token_file`, which roomd
+rewrites when it refreshes the token. Relative paths resolve against the
+config file's folder.
 
 ### Per-room settings
 
@@ -714,6 +784,8 @@ roomd refuses to start on:
 
 - unknown keys, missing env vars, rules files, prompt files or
   instructions files;
+- a `token_file` that is missing or holds no refresh token (checked when
+  roomd starts, not by `--check`), or one file named by two providers;
 - an agent with workspace tools whose `exec` program is not on roomd's
   PATH (checked when roomd starts, not by `--check`);
 - an agent config that breaks a rule under `agents.<name>` above, a
@@ -905,7 +977,8 @@ internal/checkin      check-in schedule: quiet hours, jitter, the opener's instr
 internal/media        inline images and MEDIA: tags out of replies; long-text splitting
 internal/agent        the backend contract: Run, Reply, Image, Backend, the error sentinels
 internal/hermes       backend hermes: Runs API client (start, poll, steer, stop); hermestest is a fake server
-internal/native       backend native: model client, system message, session history, the tool loop; nativetest is a fake endpoint
+internal/native       backend native: chat and Responses clients, ChatGPT token refresh, fallback, system message, session history, the tool loop;
+                      nativetest fakes /chat/completions, responsestest the Responses API and the token endpoint
 internal/tools        workspace tools (read, write, edit, bash), each call run through an exec prefix
 internal/tasks        delegated tasks: sessions, delegate and ask, worker runs, polling, recovery after a restart, notices
 internal/hindsight    Hindsight HTTP client (recall, retain, banks)

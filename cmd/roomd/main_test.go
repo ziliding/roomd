@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -239,7 +241,7 @@ agents:
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := newTasks(cfg, nil, slog.New(slog.DiscardHandler))
+	mgr, err := newTasks(cfg, testModels(), nil, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +262,44 @@ agents:
 	}
 
 	cfg.Agents["general"].Exec = []string{"roomd-no-such-program"}
-	if _, err := newTasks(cfg, nil, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "agents.general") {
+	if _, err := newTasks(cfg, testModels(), nil, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "agents.general") {
 		t.Fatalf("a missing exec program: %v", err)
+	}
+}
+
+func testModels() *models {
+	return &models{auths: map[string]*native.ChatGPTAuth{}, log: slog.New(slog.DiscardHandler)}
+}
+
+// Agents on one auth: chatgpt provider share one ChatGPTAuth; a missing
+// token file fails startup with the provider named; api: chat gives the
+// chat client.
+func TestModelsShareChatGPTAuth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(path, []byte(`{"tokens":{"access_token":"a","refresh_token":"r"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := &config.Provider{Name: "chatgpt", API: config.APIResponses, Auth: config.AuthChatGPT, TokenFile: path, BaseURL: config.DefaultChatGPTBaseURL}
+	mods := testModels()
+	a, err := mods.model(p, "big", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := mods.model(p, "small", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ra, rb := a.(*native.ResponsesClient), b.(*native.ResponsesClient)
+	if ra.Auth == nil || ra.Auth != rb.Auth || ra.BaseURL != config.DefaultChatGPTBaseURL || rb.Model != "small" {
+		t.Fatalf("clients %+v %+v", ra, rb)
+	}
+	missing := &config.Provider{Name: "other", API: config.APIResponses, Auth: config.AuthChatGPT, TokenFile: path + ".missing"}
+	if _, err := mods.model(missing, "big", nil, 0); err == nil || !strings.Contains(err.Error(), "providers.other") {
+		t.Fatalf("missing token file: err = %v", err)
+	}
+	if c, err := mods.model(&config.Provider{Name: "main", API: config.APIChat, BaseURL: "http://x/v1"}, "m", nil, 0); err != nil {
+		t.Fatal(err)
+	} else if _, ok := c.(*native.Client); !ok {
+		t.Fatalf("chat provider gave %T", c)
 	}
 }

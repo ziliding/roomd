@@ -70,7 +70,7 @@ func TestRunsCarryTheSessionHistory(t *testing.T) {
 	srv.Handle = func(n int, _ nativetest.Request) nativetest.Reply {
 		return nativetest.Reply{Content: []string{"", "hi Alex", "<think>hmm</think>\nfine"}[n]}
 	}
-	r, _ := newRunner(t, srv, func(o *Options) { v := 0.8; o.Client.Temperature = &v; o.Client.MaxTokens = 512 })
+	r, _ := newRunner(t, srv, func(o *Options) { v := 0.8; c := o.Client.(*Client); c.Temperature = &v; c.MaxTokens = 512 })
 	if st := finish(t, r, "s1", "hello"); st.Status != agent.StatusCompleted || st.Output != "hi Alex" {
 		t.Fatalf("first run %+v", st)
 	}
