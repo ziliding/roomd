@@ -69,8 +69,8 @@ func main() {
 	}
 }
 
-// legacyWarning starts the startup warning for a config in the old shape.
-const legacyWarning = "the config uses the old shape (bots, workers, tasks), converted at startup and accepted for one release; rewrite it with providers, agents and delegation as README.md shows"
+// legacyWarning starts the startup warning for a config with old keys.
+const legacyWarning = "the config uses old keys, converted at startup and accepted for one release; rewrite them with providers, agents and delegation as README.md shows"
 
 func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	startAt := time.Now()

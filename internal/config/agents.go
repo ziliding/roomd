@@ -393,6 +393,22 @@ func (c *Config) validateAgents(lookupEnv func(string) (string, bool), fail func
 	}
 }
 
+// chatProvider returns the provider that field names, failing when it is
+// not defined or does not use the chat API (the router and the summary
+// model call /chat/completions).
+func (c *Config) chatProvider(name, field string, fail func(string, ...any)) *Provider {
+	p := c.Providers[name]
+	if p == nil {
+		fail("%s %q is not defined under providers", field, name)
+		return nil
+	}
+	if p.API != APIChat {
+		fail("%s %q must use api: chat", field, name)
+		return nil
+	}
+	return p
+}
+
 func (c *Config) validateProviders(lookupEnv func(string) (string, bool), fail func(string, ...any)) {
 	names := make([]string, 0, len(c.Providers))
 	for n := range c.Providers {

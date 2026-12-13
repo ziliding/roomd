@@ -169,3 +169,71 @@ func TestDelegationCycleNamesItsAgents(t *testing.T) {
 		t.Fatalf("cycle %v in an acyclic graph", got)
 	}
 }
+
+// TestRouterAndSummaryProviders checks that the router and the summary
+// model take their endpoint from a provider, that the summary model's
+// provider and model default to the router's, and that the old inline
+// endpoints still load and are listed as legacy keys.
+func TestRouterAndSummaryProviders(t *testing.T) {
+	base := strings.Replace(agentsBase, "providers:\n",
+		"providers:\n  cheap: {base_url: \"https://cheap.example.com/v1\", key_env: K_CHEAP}\n  big: {base_url: \"https://big.example.com/v1\", key_env: K_BIG}\n", 1)
+	e := map[string]string{"K_CHEAP": "kc", "K_BIG": "kb", "K_INLINE": "ki"}
+	for k, v := range agentsEnv {
+		e[k] = v
+	}
+	const memory = "memory: {enabled: true, api_url: \"http://localhost:8888\"}\n"
+	tests := []struct {
+		name, yaml               string
+		routerURL, routerKey     string
+		sumURL, sumModel, sumKey string
+		legacy                   bool
+	}{
+		{"router provider, summary defaults to it", "router: {enabled: true, provider: cheap, model: flash}\n" + memory,
+			"https://cheap.example.com/v1", "kc", "https://cheap.example.com/v1", "flash", "kc", false},
+		{"router off still lends its provider", "router: {enabled: false, provider: cheap, model: flash}\n" + memory,
+			"", "", "https://cheap.example.com/v1", "flash", "kc", false},
+		{"summary's own provider, router's model", "router: {enabled: true, provider: cheap, model: flash}\n" +
+			"memory: {enabled: true, api_url: \"http://localhost:8888\", retain: {summary: {provider: big}}}\n",
+			"https://cheap.example.com/v1", "kc", "https://big.example.com/v1", "flash", "kb", false},
+		{"summary's own provider and model", "router: {enabled: true, provider: cheap, model: flash}\n" +
+			"memory: {enabled: true, api_url: \"http://localhost:8888\", retain: {summary: {provider: big, model: pro}}}\n",
+			"https://cheap.example.com/v1", "kc", "https://big.example.com/v1", "pro", "kb", false},
+		{"old inline router", "router: {enabled: true, base_url: \"http://inline:8000/v1\", key_env: K_INLINE, model: flash}\n" + memory,
+			"http://inline:8000/v1", "ki", "http://inline:8000/v1", "flash", "ki", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := Parse([]byte(base+tt.yaml), env(e))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r := c.Router; r.Enabled && (r.BaseURL != tt.routerURL || r.Key != tt.routerKey) {
+				t.Fatalf("router %s %q, want %s %q", r.BaseURL, r.Key, tt.routerURL, tt.routerKey)
+			}
+			if s := c.Memory.Retain.Summary; s.BaseURL != tt.sumURL || s.Model != tt.sumModel || s.Key != tt.sumKey {
+				t.Fatalf("summary %s %s %q, want %s %s %q", s.BaseURL, s.Model, s.Key, tt.sumURL, tt.sumModel, tt.sumKey)
+			}
+			if got := slices.ContainsFunc(c.LegacyKeys, func(k string) bool { return strings.HasPrefix(k, "router.") }); got != tt.legacy {
+				t.Fatalf("legacy keys %q, want a router key: %v", c.LegacyKeys, tt.legacy)
+			}
+		})
+	}
+
+	rejects := []struct{ name, yaml, want string }{
+		{"router provider undefined", "router: {enabled: true, provider: nope, model: flash}\n", `router.provider "nope" is not defined`},
+		{"router provider and inline", "router: {enabled: true, provider: cheap, base_url: \"http://x/v1\", model: flash}\n", "router.provider replaces"},
+		{"router without endpoint", "router: {enabled: true, model: flash}\n", "router.provider is required"},
+		{"summary provider undefined", "router: {enabled: true, provider: cheap, model: flash}\n" +
+			"memory: {enabled: true, api_url: \"http://localhost:8888\", retain: {summary: {provider: nope}}}\n", `memory.retain.summary.provider "nope"`},
+		{"summary provider and inline", "router: {enabled: true, provider: cheap, model: flash}\n" +
+			"memory: {enabled: true, api_url: \"http://localhost:8888\", retain: {summary: {provider: big, key_env: K_BIG}}}\n", "memory.retain.summary.provider replaces"},
+	}
+	for _, tt := range rejects {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(base+tt.yaml), env(e))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("err %v, want it to mention %q", err, tt.want)
+			}
+		})
+	}
+}

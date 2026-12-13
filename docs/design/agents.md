@@ -79,7 +79,7 @@ set is the delegation tools only.
 ## Configuration
 
 ```yaml
-providers:                      # named model endpoints, shared by agents
+providers:                      # named model endpoints, shared by agents, the router and the summary model
   main:
     api: chat                   # chat: POST {base_url}/chat/completions
     base_url: https://api.example.com/v1
@@ -184,6 +184,13 @@ agent, and `tasks` becomes `delegation`. Each native bot's `base_url` and
 `key_env` become an unnamed provider. A config that mixes the two shapes
 fails at startup. roomd logs one warning naming the old keys. README.md and
 `deploy/roomd.example.yaml` show only the new shape.
+
+The router and the summary model (`memory.retain.summary`) name a
+provider with `api: chat` in their own `provider` key. The summary
+model's provider and model each default to the router's. Their old inline
+`base_url` and `key_env` are accepted for the same release and listed in
+the same warning; a block with both a provider and an inline endpoint
+fails at startup.
 
 ## Packages
 

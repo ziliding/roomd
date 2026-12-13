@@ -472,7 +472,8 @@ deploy/roomd.service        systemd user unit
   - `encryption`: `enabled`, `pickle_key_env`, `store_dir` (default
     `crypto`); see [Encrypted rooms](#encrypted-rooms-optional).
 - **`providers.<name>`:** a model endpoint that native agents name in
-  `native.provider`: `api` (`chat`, the default: `POST
+  `native.provider`, and the router and the summary model in their
+  `provider`: `api` (`chat`, the default: `POST
   {base_url}/chat/completions`), `base_url` (including `/v1`), `key_env`.
   `api: responses`, `auth: chatgpt` and `token_file` are validated but
   refused until phase 5 of [docs/design/agents.md](docs/design/agents.md).
@@ -517,8 +518,8 @@ deploy/roomd.service        systemd user unit
   most `get_delegate_result` returns, default 8000), `max_depth` (the most
   agents in one chain of delegate and ask calls, the first included;
   default 3, at least 2).
-- **`router`:** `enabled`, `base_url` (including `/v1`), `model`, `key_env`,
-  `timeout`, `window`, `json_mode`, `log_file`.
+- **`router`:** `enabled`, `provider` (a provider with `api: chat`),
+  `model`, `timeout`, `window`, `json_mode`, `log_file`.
 - **`tracing`:** `enabled`, `endpoint` (the collector's base URL; roomd
   appends `/v1/traces`), `project` (default `roomd`), `api_key_env`
   (optional; sent as `Authorization: Bearer <key>`). See
@@ -534,8 +535,8 @@ deploy/roomd.service        systemd user unit
   - `retain.*`: `mode`, `idle_minutes`, `min_messages`, `timeout`,
     `summary`.
   - `retain.summary`: the model that writes summary-mode notes, as
-    `base_url`, `model` and `key_env`. Each field you leave out takes the
-    router's value, even when the router is off, so without the block summary
+    `provider` (with `api: chat`) and `model`. Each one you leave out takes
+    the router's, even when the router is off, so without the block summary
     mode uses the router's model. Use it to run the infrequent summary on a
     stronger model than the per-turn router.
 
@@ -644,7 +645,14 @@ it found (`roomd -check` prints it too). To migrate:
   the agent, and move `native.max_open_tasks` up to the agent;
 - move each `workers.<name>` to `agents.<name>` with `backend: hermes`, its
   `base_url`, `key_env` and `model` under `hermes:`, and drop `type`;
-- rename `tasks` to `delegation`.
+- rename `tasks` to `delegation`;
+- give `router.base_url` and `router.key_env` a `providers` entry and name
+  it in `router.provider`; do the same for `memory.retain.summary.base_url`
+  and `key_env`, or drop them to use the router's provider.
+
+The inline `base_url` and `key_env` on the router and the summary model are
+also still loaded for one release, and listed in the same warning. A
+provider and an inline endpoint on the same block are refused.
 
 ## Homelab setup
 

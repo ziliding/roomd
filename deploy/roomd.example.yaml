@@ -44,13 +44,16 @@ rooms:                                   # room IDs from Room settings → Advan
     rules_file: rules/dm.md            # the shipped one-to-one rules: no other characters, every message gets an answer
     router: false                      # the turn rules decide here, so she answers every message; with router.enabled on, false is the only useful value (default: router.enabled)
 
-# Providers are the model endpoints native agents call, by name. Several
-# agents can share one.
+# Providers are the model endpoints that native agents, the router and the
+# summary model call, by name. Several can share one.
 providers:
   main:
     api: chat                                  # chat: POST {base_url}/chat/completions (default). responses: phase 5
     base_url: https://api.example.com/v1       # OpenAI-compatible, including /v1
     key_env: ROOMD_MODEL_KEY
+  cheap:                                       # e.g. a fast, cheap model host for the router
+    base_url: https://api.venice.ai/api/v1
+    key_env: ROOMD_ROUTER_API_KEY
     # auth: chatgpt                            # phase 5: ChatGPT sign-in, with api: responses; roomd refuses it until then
     # token_file: data/chatgpt-auth.json       # phase 5: with auth: chatgpt, instead of key_env
 
@@ -128,9 +131,8 @@ delegation:                                    # applies to every delegated task
 # out the turn rules decide that turn.
 router:
   enabled: false
-  base_url: https://api.venice.ai/api/v1   # OpenAI-style base INCLUDING /v1 (unlike hermes.base_url); roomd appends /chat/completions
+  provider: cheap                          # a key of providers, with api: chat; roomd posts to its /chat/completions
   model: "<router model id>"               # e.g. your DeepSeek Flash id; list ids with GET <base_url>/models
-  key_env: ROOMD_ROUTER_API_KEY            # env var holding the API key
   timeout: 15s                             # per router call; on timeout the turn rules decide
   window: 12                               # recent messages the router sees
   json_mode: true                          # sends response_format json_object; set false if the endpoint rejects it
@@ -146,8 +148,8 @@ router:
 #     Any error or timeout: logged, and the turn goes ahead without memory.
 #   retain: once a conversation has been quiet for idle_minutes (or !reset
 #     ended it), ONE document for it goes into the bank. mode summary uses
-#     retain.summary's model; each field left out takes the router's
-#     base_url/model/key_env (router.enabled may stay false).
+#     retain.summary's provider and model; each one left out takes the
+#     router's (router.enabled may stay false).
 memory:
   enabled: false
   api_url: http://localhost:8888     # Hindsight server, without /v1
@@ -165,10 +167,9 @@ memory:
     idle_minutes: 30                 # quiet time before a conversation is written
     min_messages: 4                  # shorter conversations are not written
     timeout: 2m                      # per summarizer call and per Hindsight retain call
-    # summary:                       # the summary-mode model; each field left out takes the router's
-    #   base_url: https://api.venice.ai/api/v1
-    #   model: z-ai-glm-5-3          # infrequent task: a stronger model than the per-turn router is affordable
-    #   key_env: ROOMD_SUMMARY_KEY
+    # summary:                       # the summary-mode model; provider and model each default to the router's
+    #   provider: main               # a key of providers, with api: chat
+    #   model: "<model id>"          # infrequent task: a stronger model than the per-turn router is affordable
 
 # Check-ins (optional): once a room has been quiet (nobody has written) for
 # `after`, one bot is asked to start something: a thought, news, a question.

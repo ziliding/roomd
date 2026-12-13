@@ -8,7 +8,8 @@
 // feature that design adds in a later phase with an error naming the
 // phase. The old shape (bots, workers, tasks) is converted to agents
 // (legacy.go) and listed in Config.LegacyKeys; a config mixing both shapes
-// is refused.
+// is refused. The router and the summary model name a provider; their old
+// inline base_url and key_env are still accepted and listed there too.
 package config
 
 import (
@@ -42,10 +43,14 @@ const (
 // and nothing here is validated.
 type Router struct {
 	Enabled bool `yaml:"enabled"`
-	// BaseURL is an OpenAI-style base that already includes /v1 (e.g.
-	// https://api.venice.ai/api/v1); roomd appends /chat/completions.
+	// Provider names the endpoint (a key of providers, with api: chat);
+	// roomd posts to its /chat/completions.
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+	// BaseURL and KeyEnv are the old inline endpoint, accepted instead of
+	// Provider for one release. After Load, BaseURL and Key hold the
+	// effective endpoint either way.
 	BaseURL string        `yaml:"base_url"`
-	Model   string        `yaml:"model"`
 	KeyEnv  string        `yaml:"key_env"`
 	Timeout time.Duration `yaml:"timeout"` // per router call; on timeout the turn rules decide
 	Window  int           `yaml:"window"`  // how many recent transcript messages the router sees
@@ -57,7 +62,7 @@ type Router struct {
 	// config file's folder.
 	LogFile string `yaml:"log_file"`
 
-	Key string `yaml:"-"` // resolved from KeyEnv
+	Key string `yaml:"-"` // the provider's key, or resolved from KeyEnv
 }
 
 // Memory configures the shared group bank in Hindsight (phase 3). Only
@@ -129,20 +134,23 @@ type MemoryRetain struct {
 	IdleMinutes int           `yaml:"idle_minutes"` // quiet time before a conversation is written
 	MinMessages int           `yaml:"min_messages"` // shorter conversations are skipped
 	Timeout     time.Duration `yaml:"timeout"`      // per summarizer call and per retain call
-	// Summary is the model that writes summary-mode notes. Each field left
-	// empty takes the router's (router.base_url, router.model,
-	// router.key_env), so configs without this block keep working.
+	// Summary is the model that writes summary-mode notes. Its provider
+	// and its model each default to the router's, so configs without this
+	// block keep working.
 	Summary SummaryModel `yaml:"summary"`
 }
 
-// SummaryModel is an OpenAI-compatible chat model. After Load it holds the
-// effective values (router defaults filled in) and the resolved Key.
+// SummaryModel is an OpenAI-compatible chat model. After Load, BaseURL,
+// Model and Key hold the effective values (router defaults filled in).
 type SummaryModel struct {
+	Provider string `yaml:"provider"` // a key of providers, with api: chat
+	Model    string `yaml:"model"`
+	// BaseURL and KeyEnv are the old inline endpoint, accepted instead of
+	// Provider for one release; each one left empty takes the router's.
 	BaseURL string `yaml:"base_url"` // includes /v1
-	Model   string `yaml:"model"`
 	KeyEnv  string `yaml:"key_env"`
 
-	Key string `yaml:"-"` // resolved from the effective key_env
+	Key string `yaml:"-"` // the provider's key, or resolved from the effective key_env
 }
 
 // RecallOn reports whether recall runs (memory on and recall not disabled).
@@ -307,9 +315,10 @@ type Config struct {
 	Encryption Encryption        `yaml:"encryption"`
 	Tracing    Tracing           `yaml:"tracing"`
 
-	// LegacyKeys names the old-shape keys (bots, workers, tasks and the
-	// keys inside them) that Parse converted to the agents shape; empty for
-	// a config written in the agents shape. roomd logs them once at startup.
+	// LegacyKeys names the old-shape keys that Parse converted: bots,
+	// workers, tasks and the keys inside them, and an inline base_url or
+	// key_env on the router or the summary model. Empty for a config in the
+	// current shape. roomd logs them once at startup.
 	LegacyKeys []string `yaml:"-"`
 }
 
@@ -509,6 +518,8 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 	if err := f.Legacy.convert(&cfg); err != nil {
 		return nil, err
 	}
+	cfg.LegacyKeys = append(cfg.LegacyKeys, cfg.inlineEndpointKeys()...)
+	sort.Strings(cfg.LegacyKeys)
 	cfg.applyDefaults()
 	if err := cfg.validate(lookupEnv); err != nil {
 		return nil, err
@@ -702,8 +713,20 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 	c.validateRooms(fail)
 	c.validateCheckIn(fail)
 	if c.Router.Enabled {
-		if !strings.HasPrefix(c.Router.BaseURL, "http://") && !strings.HasPrefix(c.Router.BaseURL, "https://") {
-			fail("router.base_url must be an http(s) URL")
+		switch r := &c.Router; {
+		case r.Provider != "" && (r.BaseURL != "" || r.KeyEnv != ""):
+			fail("router.provider replaces router.base_url and router.key_env; remove them")
+		case r.Provider != "":
+			if p := c.chatProvider(r.Provider, "router.provider", fail); p != nil {
+				r.BaseURL, r.Key = p.BaseURL, p.Key
+			}
+		case r.BaseURL == "" && r.KeyEnv == "":
+			fail("router.provider is required when the router is enabled")
+		default:
+			if !isHTTPURL(r.BaseURL) {
+				fail("router.base_url must be an http(s) URL")
+			}
+			r.Key = resolveEnv(lookupEnv, r.KeyEnv, "router.key_env", fail)
 		}
 		if strings.TrimSpace(c.Router.Model) == "" {
 			fail("router.model is required when the router is enabled")
@@ -714,7 +737,6 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 		if c.Router.Window < 1 {
 			fail("router.window must be >= 1")
 		}
-		c.Router.Key = resolveEnv(lookupEnv, c.Router.KeyEnv, "router.key_env", fail)
 	}
 	c.validateMemory(lookupEnv, fail)
 	if c.Encryption.Enabled {
@@ -887,8 +909,8 @@ func (c *Config) validateMemory(lookupEnv func(string) (string, bool), fail func
 		}
 	}
 	if anyRetain && m.Retain.Mode == RetainSummary {
-		// The summary model defaults, field by field, to the router's, which
-		// is configured even when the router itself is off.
+		// The summary model's provider and model each default to the
+		// router's, which are configured even when the router itself is off.
 		sm, r := &m.Retain.Summary, &c.Router
 		from := func(own, router *string, name string) string {
 			if strings.TrimSpace(*own) != "" {
@@ -897,24 +919,54 @@ func (c *Config) validateMemory(lookupEnv func(string) (string, bool), fail func
 			*own = *router
 			return "router." + name + " (memory.retain.summary." + name + " is unset; router.enabled may stay false)"
 		}
-		urlField, modelField := from(&sm.BaseURL, &r.BaseURL, "base_url"), from(&sm.Model, &r.Model, "model")
-		ownKey := strings.TrimSpace(sm.KeyEnv) != ""
-		keyField := from(&sm.KeyEnv, &r.KeyEnv, "key_env")
-		if !strings.HasPrefix(sm.BaseURL, "http://") && !strings.HasPrefix(sm.BaseURL, "https://") {
-			fail("memory.retain.mode summary: %s must be an http(s) URL", urlField)
-		}
-		if strings.TrimSpace(sm.Model) == "" {
+		if modelField := from(&sm.Model, &r.Model, "model"); strings.TrimSpace(sm.Model) == "" {
 			fail("memory.retain.mode summary: %s is required", modelField)
 		}
-		if !ownKey && r.Enabled {
-			sm.Key = r.Key // resolved above
-		} else {
-			sm.Key = resolveEnv(lookupEnv, sm.KeyEnv, keyField+" (for memory.retain.mode summary)", fail)
-			if !ownKey {
-				r.Key = sm.Key
+		switch {
+		case sm.Provider != "" && (sm.BaseURL != "" || sm.KeyEnv != ""):
+			fail("memory.retain.summary.provider replaces memory.retain.summary.base_url and key_env; remove them")
+		case sm.Provider != "":
+			if p := c.chatProvider(sm.Provider, "memory.retain.summary.provider", fail); p != nil {
+				sm.BaseURL, sm.Key = p.BaseURL, p.Key
+			}
+		case sm.BaseURL == "" && sm.KeyEnv == "" && r.Provider != "":
+			sm.Provider = r.Provider
+			field := "router.provider (memory.retain.summary.provider is unset; router.enabled may stay false)"
+			if p := c.chatProvider(r.Provider, field, fail); p != nil {
+				sm.BaseURL, sm.Key = p.BaseURL, p.Key
+			}
+		default:
+			// The old inline endpoint: base_url and key_env each default to
+			// the router's inline ones.
+			urlField := from(&sm.BaseURL, &r.BaseURL, "base_url")
+			ownKey := strings.TrimSpace(sm.KeyEnv) != ""
+			keyField := from(&sm.KeyEnv, &r.KeyEnv, "key_env")
+			if !isHTTPURL(sm.BaseURL) {
+				fail("memory.retain.mode summary: %s must be an http(s) URL", urlField)
+			}
+			if !ownKey && r.Enabled {
+				sm.Key = r.Key // resolved above
+			} else {
+				sm.Key = resolveEnv(lookupEnv, sm.KeyEnv, keyField+" (for memory.retain.mode summary)", fail)
+				if !ownKey {
+					r.Key = sm.Key
+				}
 			}
 		}
 	}
+}
+
+// inlineEndpointKeys names the router's and the summary model's old inline
+// endpoint keys, when the file sets them, for Config.LegacyKeys.
+func (c *Config) inlineEndpointKeys() []string {
+	var keys []string
+	if r := c.Router; r.BaseURL != "" || r.KeyEnv != "" {
+		keys = append(keys, "router.base_url and key_env (now router.provider)")
+	}
+	if s := c.Memory.Retain.Summary; s.BaseURL != "" || s.KeyEnv != "" {
+		keys = append(keys, "memory.retain.summary.base_url and key_env (now memory.retain.summary.provider)")
+	}
+	return keys
 }
 
 var bankIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$`)
