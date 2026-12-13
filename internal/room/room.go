@@ -1,6 +1,6 @@
 // Package room is the orchestrator: it records every room message, and for
 // each message from the user runs one serialized chain of bot turns
-// (decide → build delta → start a Hermes run → post as the bot → decide
+// (decide → build delta → start a run on the bot's backend → post as the bot → decide
 // again).
 //
 // One worker goroutine per room means one turn in flight per room. A user
@@ -83,8 +83,8 @@ type Poster interface {
 
 // Memory supplies the recollections block for one bot turn ("" for none)
 // and the ids of the memories in it. It must never fail a turn: errors are
-// its own to log. Delivered is called only after the run succeeded (Hermes
-// then holds the block), so a failed run offers them again. Delivered may be
+// its own to log. Delivered is called only after the run succeeded (the
+// backend then holds the block), so a failed run offers them again. Delivered may be
 // called from a background goroutine.
 type Memory interface {
 	Block(ctx context.Context, roomID, sessionID string) (string, []string)
@@ -96,7 +96,7 @@ type Bot struct {
 	Key     string
 	Poster  Poster
 	Backend agent.Backend // runs the bot's turns (hermes.Client or native.Runner)
-	System  string        // byte-identical on every call (keeps Hermes' prompt cache warm)
+	System  string        // byte-identical on every call (keeps the provider's prompt cache warm)
 }
 
 // Defaults for Options left zero.
@@ -285,7 +285,8 @@ func or0(d, def time.Duration) time.Duration {
 
 // Run starts one worker per room and blocks until ctx is done and they, and
 // every run they are following, exit. A run still going at shutdown is
-// logged and left to Hermes; its result is not posted.
+// logged and its result is not posted: a Hermes run continues there, a
+// native run stops with roomd.
 func (o *Orchestrator) Run(ctx context.Context) {
 	started := o.now()
 	for _, w := range o.rooms {
@@ -851,7 +852,7 @@ func (o *Orchestrator) decide(ctx context.Context, w *worker, epoch int64, st tu
 }
 
 // steer handles a user message that names busy bots: it is steered into
-// each one's run (acknowledged with a ✓ reaction from the bot). If Hermes
+// each one's run (acknowledged with a ✓ reaction from the bot). If the backend
 // refuses a steer, or the run ends without consuming it, the message simply
 // reaches the bot in its next delta. It reports whether the message is
 // fully handled: it named only busy bots and is not addressed to the group,
@@ -941,7 +942,7 @@ type job struct {
 	// Set by follow before done is closed (or before it finishes the job itself).
 	run     agent.Run
 	err     error
-	steered []steerReq // accepted by Hermes
+	steered []steerReq // accepted by the backend
 
 	backgrounded bool // guarded by worker.mu
 }
@@ -1021,7 +1022,7 @@ func (o *Orchestrator) speakReplying(ctx context.Context, w *worker, botKey, tri
 	}
 	sid := SessionID(roomID, botKey, gen)
 
-	log.Info("calling hermes", "session", sid, "delta_lines", strings.Count(delta, "\n")+1)
+	log.Info("starting a run", "session", sid, "delta_lines", strings.Count(delta, "\n")+1)
 	log.Debug("delta", "text", delta)
 	var memory string
 	var memIDs []string
@@ -1045,13 +1046,13 @@ func (o *Orchestrator) speakReplying(ctx context.Context, w *worker, botKey, tri
 	runCtx := tasks.WithRunMeta(turnCtx, o.runMeta(w, botKey, req))
 	runID, err := bot.Backend.Start(runCtx, sid, bot.System, att.input(framed), att.images...)
 	if errors.Is(err, agent.ErrRejected) && len(att.images) > 0 {
-		log.Warn("hermes refused the run with images; retrying without them", "err", err)
+		log.Warn("the backend refused the run with images; retrying without them", "err", err)
 		att = att.withoutImages(w, botKey)
 		runID, err = bot.Backend.Start(runCtx, sid, bot.System, att.input(framed))
 	}
 	if err != nil {
 		// Cursor stays put: the same delta is offered next time.
-		log.Error("starting hermes run", "session", sid, "err", err)
+		log.Error("starting the run failed", "session", sid, "err", err)
 		span.end("", silent, "starting the run: "+err.Error())
 		return "", silent
 	}
@@ -1129,7 +1130,7 @@ loop:
 			c, cancel := bg()
 			typing(c, false)
 			cancel()
-			log.Warn("roomd is stopping while a run is in flight; it continues in Hermes, but its result will not be posted",
+			log.Warn("roomd is stopping while a run is in flight; its result will not be posted",
 				"session", j.sid, "running_for", o.now().Sub(j.start).Round(time.Second))
 			j.span.end("", silent, "roomd stopped with the run in flight")
 			return
@@ -1152,7 +1153,7 @@ loop:
 		case <-poll.C:
 			r, err := bot.Backend.Status(ctx, j.runID)
 			if err != nil {
-				if errors.Is(err, agent.ErrRunNotFound) { // Hermes no longer knows the run
+				if errors.Is(err, agent.ErrRunNotFound) { // the backend no longer knows the run
 					run, runErr = agent.Run{ID: j.runID, Status: agent.StatusFailed}, err
 					break loop
 				}
@@ -1229,7 +1230,7 @@ func (o *Orchestrator) finish(ctx context.Context, w *worker, j *job, background
 	if err != nil {
 		// Cursor stays put: the same delta (and any steered message) is
 		// offered next time.
-		log.Error("hermes run produced no reply", "run", j.runID, "status", j.run.Status, "err", err)
+		log.Error("run produced no reply", "run", j.runID, "status", j.run.Status, "err", err)
 		failure = "no reply: " + err.Error()
 		if j.imgSeq > 0 && j.run.Status == "failed" {
 			log.Warn("the run carried images; the retry leaves them out")
@@ -1242,7 +1243,7 @@ func (o *Orchestrator) finish(ctx context.Context, w *worker, j *job, background
 		}
 		return "", silent
 	}
-	// Hermes now holds the delta (and any memory block) as a user turn, so
+	// The backend now holds the delta (and any memory block) as a user turn, so
 	// never resend it. After a /reset the cursor already sits at the reset
 	// point, and steers went to the old session, so neither is touched.
 	if w.resets.Load() == j.resets {
@@ -1362,12 +1363,12 @@ func failureNotice(name, status string) string {
 	case agent.StatusCancelled:
 		return name + "'s task was cancelled."
 	case agent.StatusInterrupted, agent.StatusUnknown:
-		return name + "'s task was interrupted (Hermes restarted)."
+		return name + "'s task was interrupted (a restart) before it finished."
 	}
 	return name + " couldn't finish that task."
 }
 
-// SessionID is the API-owned Hermes session id for one bot in one room:
+// SessionID is the session id for one bot in one room, on either backend:
 // grp-<first 12 hex of sha256(room id)>-<bot>-g<generation>. It only uses
 // path-safe characters; it never changes except when /reset bumps the
 // generation, because Hermes retires deleted ids permanently.
@@ -1400,7 +1401,7 @@ func SystemPrompt(rules string, r *roster.Roster, botKey string, blurbs map[stri
 	).Replace(rules)
 }
 
-// Frame wraps the attributed delta in the user message sent to Hermes. The
+// Frame wraps the attributed delta in the user message sent to the backend. The
 // trailing instruction stops models from continuing the transcript (echoing
 // it, or writing other characters' messages) instead of replying.
 func Frame(delta, self string) string { return FrameWith(delta, self, "") }
