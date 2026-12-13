@@ -1,8 +1,9 @@
-// Package tools implements the workspace tools of a native agent: read,
-// write, edit and bash. Their behaviour is modelled on pi's tools
+// Package tools implements the workspace tools of a native agent: the
+// command tools read, write, edit and bash, and the web tools fetch and
+// search. The command tools' behaviour is modelled on pi's tools
 // (badlogic/pi-mono); the code and the wording are roomd's own.
 //
-//   - Every call runs one command: the agent's exec prefix, then
+//   - Every command tool call runs one command: the agent's exec prefix, then
 //     "sh", "-c" and a script roomd writes. The command runs wherever the
 //     prefix puts it (a container, another user through sudo -u, a bwrap
 //     sandbox), never as roomd's own user. Paths and other values are
@@ -25,6 +26,20 @@
 //   - Output over OutputMaxChars keeps its first and last part with a line
 //     saying how many characters were cut. A tool result is the only place a
 //     command's output reaches the model.
+//   - The web tools run in roomd's process and need no exec. fetch GETs an
+//     http(s) URL and returns its final URL, status, content type and
+//     text: HTML becomes text (scripts, styles and the head dropped, blocks
+//     on their own lines, links as "text (url)"); other text, JSON and XML
+//     come back as they are; any other content type is an error. It
+//     connects only to public addresses: its dialer refuses loopback,
+//     private, link-local, CGNAT, unspecified and multicast addresses after
+//     DNS resolution, redirects included, and it uses no proxy. It reads at
+//     most FetchMaxBytes, follows at most FetchMaxRedirects redirects, and
+//     cuts the text at OutputMaxChars, naming the offset that continues it.
+//   - search asks the Searcher in Options (Brave here, or the ChatGPT
+//     searcher of internal/native) and returns up to MaxSearchCount
+//     results, numbered, as title, URL and snippet, then the search model's
+//     answer when the backend writes one, marked as such.
 //   - Call returns an error for a call that did nothing useful (bad
 //     arguments, a missing file, an edit without exactly one match); its
 //     message is written for the model.
@@ -37,6 +52,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os/exec"
 	"slices"
 	"strings"
@@ -48,14 +64,19 @@ import (
 
 // Tool names.
 const (
-	Read  = "read"
-	Write = "write"
-	Edit  = "edit"
-	Bash  = "bash"
+	Read   = "read"
+	Write  = "write"
+	Edit   = "edit"
+	Bash   = "bash"
+	Fetch  = "fetch"
+	Search = "search"
 )
 
 // Names lists every workspace tool.
-var Names = []string{Read, Write, Edit, Bash}
+var Names = []string{Read, Write, Edit, Bash, Fetch, Search}
+
+// CommandTools are the tools that run a command through exec.
+var CommandTools = []string{Read, Write, Edit, Bash}
 
 // Limits.
 const (
@@ -74,35 +95,48 @@ const (
 // Options configure a Set.
 type Options struct {
 	Tools          []string      // the tools offered, a subset of Names
-	Exec           []string      // the argv prefix every command runs through (required)
+	Exec           []string      // the argv prefix every command runs through (required with a command tool)
 	Workdir        string        // every command starts here ("" : where exec puts it)
 	MaxTimeout     time.Duration // the largest bash timeout (0: no cap beyond the default)
 	OutputMaxChars int           // 0: DefaultOutputMaxChars
+	Search         Searcher      // required with search
 }
 
 // Set is one agent's workspace tools.
 type Set struct {
-	o Options
+	o   Options
+	web *http.Client // fetch's: public addresses only
+	// allowPrivate lets fetch reach any address, for tests against a local
+	// server.
+	allowPrivate bool
 }
 
-// New returns the tools in o.Tools. It fails when exec's program is not
-// found.
+// New returns the tools in o.Tools. It fails when a command tool has no
+// exec or exec's program is not found, and when search has no
+// SearchOptions.
 func New(o Options) (*Set, error) {
-	if len(o.Exec) == 0 {
-		return nil, errors.New("tools: exec is required")
-	}
-	if _, err := exec.LookPath(o.Exec[0]); err != nil {
-		return nil, fmt.Errorf("tools: exec: %w", err)
-	}
 	for _, t := range o.Tools {
 		if !slices.Contains(Names, t) {
 			return nil, fmt.Errorf("tools: %q is not a workspace tool", t)
 		}
 	}
+	if slices.ContainsFunc(o.Tools, func(t string) bool { return slices.Contains(CommandTools, t) }) {
+		if len(o.Exec) == 0 {
+			return nil, errors.New("tools: exec is required with read, write, edit or bash")
+		}
+		if _, err := exec.LookPath(o.Exec[0]); err != nil {
+			return nil, fmt.Errorf("tools: exec: %w", err)
+		}
+	}
+	if slices.Contains(o.Tools, Search) && o.Search == nil {
+		return nil, errors.New("tools: search needs a Searcher")
+	}
 	if o.OutputMaxChars <= 0 {
 		o.OutputMaxChars = DefaultOutputMaxChars
 	}
-	return &Set{o: o}, nil
+	s := &Set{o: o}
+	s.web = s.fetchClient()
+	return s, nil
 }
 
 // Specs describes the tools, in the order of Options.Tools.
@@ -164,6 +198,21 @@ func (s *Set) spec(name string) agent.ToolSpec {
 				"command": str("The command line."),
 				"timeout": num(fmt.Sprintf("Seconds before the command is killed. Default %d, %s.", int(DefaultBashTimeout.Seconds()), most)),
 			})}
+	case Fetch:
+		return agent.ToolSpec{Name: Fetch,
+			Description: fmt.Sprintf("Fetch a web page or other text over http(s) and return it as plain text, with links as text (url). "+
+				"Returns at most %d characters per call; continue a longer text with offset. Reaches only the public internet.", s.o.OutputMaxChars),
+			Parameters: object([]string{"url"}, map[string]any{
+				"url":    str("The http or https URL."),
+				"offset": num("The first character to return, counted from 0. Default 0; the result names the offset that continues it."),
+			})}
+	case Search:
+		return agent.ToolSpec{Name: Search,
+			Description: "Search the web. Returns the top results, each with its title, URL and a snippet. Fetch a result's URL to read the page.",
+			Parameters: object([]string{"query"}, map[string]any{
+				"query": str("What to search for, as you would type it into a search engine."),
+				"count": num(fmt.Sprintf("How many results. Default %d, maximum %d.", DefaultSearchCount, MaxSearchCount)),
+			})}
 	}
 	return agent.ToolSpec{Name: name}
 }
@@ -183,16 +232,26 @@ func (s *Set) Call(ctx context.Context, name, arguments string) (string, error) 
 		New     string `json:"new"`
 		Command string `json:"command"`
 		Timeout int    `json:"timeout"`
+		URL     string `json:"url"`
+		Query   string `json:"query"`
+		Count   int    `json:"count"`
 	}
 	if a := strings.TrimSpace(arguments); a != "" {
 		if err := json.Unmarshal([]byte(a), &args); err != nil {
 			return "", fmt.Errorf("the arguments are not valid JSON: %v", err)
 		}
 	}
-	if name != Bash && strings.TrimSpace(args.Path) == "" {
+	if (name == Read || name == Write || name == Edit) && strings.TrimSpace(args.Path) == "" {
 		return "", errors.New("path is required")
 	}
 	switch name {
+	case Fetch:
+		if strings.TrimSpace(args.URL) == "" {
+			return "", errors.New("url is required")
+		}
+		return s.fetch(ctx, args.URL, args.Offset)
+	case Search:
+		return s.search(ctx, args.Query, args.Count)
 	case Read:
 		return s.read(ctx, args.Path, args.Offset, args.Limit)
 	case Write:

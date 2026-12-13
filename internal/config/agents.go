@@ -97,10 +97,11 @@ type Agent struct {
 	InstructionsFile string        `yaml:"instructions_file"`
 	Timeout          time.Duration `yaml:"timeout"`
 
-	// Exec is the argv prefix every workspace tool call runs through (roomd
-	// appends sh -c <script>); Workdir, an absolute path where that command
-	// runs, is where each call starts. OutputMaxChars is the most output a
-	// tool result carries (default DefaultOutputMaxChars).
+	// Exec is the argv prefix every command tool call (read, write, edit,
+	// bash) runs through (roomd appends sh -c <script>); Workdir, an
+	// absolute path where that command runs, is where each call starts.
+	// OutputMaxChars is the most output a workspace tool result carries
+	// (default DefaultOutputMaxChars).
 	Exec           []string `yaml:"exec"`
 	Workdir        string   `yaml:"workdir"`
 	OutputMaxChars int      `yaml:"output_max_chars"`
@@ -117,7 +118,7 @@ func (a *Agent) Has(tool string) bool { return slices.Contains(a.Tools, tool) }
 func (a *Agent) delegates() bool { return a.Has(ToolDelegate) || a.Has(ToolAsk) }
 
 // WorkspaceTools returns the agent's workspace tools (read, write, edit,
-// bash), in the order its tools list them.
+// bash, fetch, search), in the order its tools list them.
 func (a *Agent) WorkspaceTools() []string {
 	var ws []string
 	for _, t := range a.Tools {
@@ -129,6 +130,17 @@ func (a *Agent) WorkspaceTools() []string {
 }
 
 func (a *Agent) workspace() bool { return len(a.WorkspaceTools()) > 0 }
+
+// commands returns the agent's command tools (read, write, edit, bash).
+func (a *Agent) commands() []string {
+	var cs []string
+	for _, t := range a.Tools {
+		if slices.Contains(commandTools, t) {
+			cs = append(cs, t)
+		}
+	}
+	return cs
+}
 
 // Native is how roomd runs an agent with backend native.
 type Native struct {
@@ -204,12 +216,16 @@ const (
 	ToolWrite     = "write"
 	ToolEdit      = "edit"
 	ToolBash      = "bash"
+	ToolFetch     = "fetch"
+	ToolSearch    = "search"
 )
 
 var (
-	knownTools     = []string{ToolDelegate, ToolGetResult, ToolCancel, ToolAsk, ToolRead, ToolWrite, ToolEdit, ToolBash}
-	workspaceTools = []string{ToolRead, ToolWrite, ToolEdit, ToolBash}
-	delegationSet  = []string{ToolDelegate, ToolGetResult, ToolCancel}
+	knownTools     = []string{ToolDelegate, ToolGetResult, ToolCancel, ToolAsk, ToolRead, ToolWrite, ToolEdit, ToolBash, ToolFetch, ToolSearch}
+	workspaceTools = []string{ToolRead, ToolWrite, ToolEdit, ToolBash, ToolFetch, ToolSearch}
+	// commandTools are the workspace tools that run a command through exec.
+	commandTools  = []string{ToolRead, ToolWrite, ToolEdit, ToolBash}
+	delegationSet = []string{ToolDelegate, ToolGetResult, ToolCancel}
 	// DelegationTools are the tools that hand work to other agents or
 	// follow it.
 	DelegationTools = []string{ToolDelegate, ToolAsk, ToolGetResult, ToolCancel}
@@ -446,6 +462,7 @@ func (c *Config) validateAgents(lookupEnv func(string) (string, bool), fail func
 			}
 		}
 	}
+	c.validateSearch(lookupEnv, fail)
 	if cycle := c.delegationCycle(); cycle != nil {
 		fail("delegates_to forms a cycle: %s", strings.Join(cycle, " → "))
 	}
@@ -458,6 +475,57 @@ func (c *Config) validateAgents(lookupEnv func(string) (string, bool), fail func
 	}
 	if d.MaxDepth < 2 {
 		fail("delegation.max_depth must be at least 2 (the agent that delegates and the one that works)")
+	}
+}
+
+// validateSearch checks the search block when an agent lists search, and
+// resolves its provider or key.
+func (c *Config) validateSearch(lookupEnv func(string) (string, bool), fail func(string, ...any)) {
+	used := false
+	for _, a := range c.Agents {
+		if a != nil && a.Has(ToolSearch) {
+			used = true
+		}
+	}
+	if !used {
+		return
+	}
+	s := &c.Search
+	if s.API == "" {
+		s.API = SearchChatGPT
+	}
+	switch s.API {
+	case SearchChatGPT:
+		if s.BaseURL != "" || s.KeyEnv != "" {
+			fail("search: base_url and key_env are for api: brave; api: chatgpt uses provider and model")
+		}
+		if s.Model == "" {
+			fail("search.model is required with api: chatgpt")
+		}
+		p, ok := c.Providers[s.Provider]
+		switch {
+		case s.Provider == "":
+			fail("search.provider is required with api: chatgpt (a provider with api: responses)")
+		case !ok || p == nil:
+			fail("search.provider %q is not defined under providers", s.Provider)
+		case p.API != APIResponses:
+			fail("search.provider %q must use api: responses (the hosted web_search tool is a Responses API tool)", s.Provider)
+		default:
+			s.P = p
+		}
+	case SearchBrave:
+		if s.Provider != "" || s.Model != "" {
+			fail("search: provider and model are for api: chatgpt; api: brave uses key_env")
+		}
+		if s.BaseURL == "" {
+			s.BaseURL = DefaultBraveBaseURL
+		}
+		if !isHTTPURL(s.BaseURL) {
+			fail("search.base_url must be an http(s) URL")
+		}
+		s.Key = resolveEnv(lookupEnv, s.KeyEnv, "search.key_env", fail)
+	default:
+		fail("search.api %q must be %s or %s", s.API, SearchChatGPT, SearchBrave)
 	}
 }
 
@@ -589,20 +657,27 @@ func (c *Config) validateTools(where string, a *Agent, fail func(string, ...any)
 	if a.Has(ToolDelegate) && a.Seated() && (!a.Has(ToolGetResult) || !a.Has(ToolCancel)) {
 		fail("%s.tools: a seated agent with delegate also lists %s and %s (roomd offers the three together)", where, ToolGetResult, ToolCancel)
 	}
-	if ws := a.WorkspaceTools(); len(ws) > 0 {
+	if cs := a.commands(); len(cs) > 0 {
 		if len(a.Exec) == 0 {
-			fail("%s.tools: %s need exec (every workspace tool runs through it, never as roomd's own user)", where, strings.Join(ws, ", "))
+			fail("%s.tools: %s need exec (every command tool runs through it, never as roomd's own user)", where, strings.Join(cs, ", "))
 		} else if strings.TrimSpace(a.Exec[0]) == "" {
 			fail("%s.exec: the first element is the program to run and cannot be empty", where)
 		}
 		if a.Workdir != "" && !strings.HasPrefix(a.Workdir, "/") {
 			fail("%s.workdir %q must be an absolute path (it is a path where exec runs the command, not relative to the config file)", where, a.Workdir)
 		}
+	} else if len(a.Exec) > 0 || a.Workdir != "" {
+		fail("%s: exec and workdir are for the command tools (read, write, edit, bash)", where)
+	}
+	if a.workspace() {
 		if a.OutputMaxChars < 1000 {
 			fail("%s.output_max_chars must be at least 1000", where)
 		}
-	} else if len(a.Exec) > 0 || a.Workdir != "" || a.OutputMaxChars != 0 {
-		fail("%s: exec, workdir and output_max_chars are for the workspace tools (read, write, edit, bash)", where)
+	} else if a.OutputMaxChars != 0 {
+		fail("%s: output_max_chars is for the workspace tools (read, write, edit, bash, fetch, search)", where)
+	}
+	if a.Has(ToolSearch) && c.Search == (Search{}) {
+		fail("%s.tools: search needs the top-level search block", where)
 	}
 	if a.MaxOpenTasks < 0 {
 		fail("%s.max_open_tasks must be at least 1", where)

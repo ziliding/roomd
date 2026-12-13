@@ -53,9 +53,10 @@ linters:
             - "**/internal/tools/**"
           allow:
             - github.com/ziliding/hermes-roomd/internal/agent
+            - github.com/ziliding/hermes-roomd/internal/tools/bravetest
           deny:
             - pkg: github.com/ziliding/hermes-roomd/internal
-              desc: tools imports nothing from roomd but agent
+              desc: tools imports nothing from roomd but agent and its own fake
         agent:
           list-mode: lax
           files:

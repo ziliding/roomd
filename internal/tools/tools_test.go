@@ -11,12 +11,12 @@ import (
 	"time"
 )
 
-// newSet returns every tool, run locally through exec [env] in a fresh
-// temporary working directory.
+// newSet returns every command tool, run locally through exec [env] in a
+// fresh temporary working directory.
 func newSet(t *testing.T, mod func(*Options)) (*Set, string) {
 	t.Helper()
 	dir := t.TempDir()
-	o := Options{Tools: Names, Exec: []string{"env"}, Workdir: dir, MaxTimeout: time.Minute}
+	o := Options{Tools: CommandTools, Exec: []string{"env"}, Workdir: dir, MaxTimeout: time.Minute}
 	if mod != nil {
 		mod(&o)
 	}
@@ -49,8 +49,14 @@ func TestNewNeedsExec(t *testing.T) {
 	if _, err := New(Options{Tools: []string{Read}}); err == nil {
 		t.Fatal("no exec: want an error")
 	}
-	if _, err := New(Options{Tools: []string{"fetch"}, Exec: []string{"env"}}); err == nil {
+	if _, err := New(Options{Tools: []string{"browse"}, Exec: []string{"env"}}); err == nil {
 		t.Fatal("an unknown tool: want an error")
+	}
+	if _, err := New(Options{Tools: []string{Fetch}}); err != nil {
+		t.Fatalf("fetch alone needs no exec: %v", err)
+	}
+	if _, err := New(Options{Tools: []string{Search}}); err == nil {
+		t.Fatal("search without a Searcher: want an error")
 	}
 }
 

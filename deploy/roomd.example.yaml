@@ -139,11 +139,15 @@ agents:
   #     # max_tool_rounds: 40                  # model calls per task run (default 40 without a seat)
   #     # history: {max_messages: 60, drop_to: 30}   # bounds each task session (continued with delegate's or ask's session)
   #   instructions_file: rules/worker.md
-  #   tools: [read, write, edit, bash]         # the workspace tools; each needs exec
-  #   exec: [docker, exec, -i, roomd-sandbox]  # argv prefix of every tool call; roomd appends: sh -c <script>
-  #                                            # e.g. [sudo, -u, worker, --]; [env] runs as roomd itself (tests only)
-  #   workdir: /work                           # absolute path where exec runs; every call starts here
-  #   # output_max_chars: 16000                # longer tool output keeps its start and end
+  #   tools: [read, write, edit, bash, fetch, search]   # the workspace tools: read, write, edit and bash run commands
+  #                                            # through exec; fetch (a public web page as text) and search (the search
+  #                                            # block below: a ChatGPT web search or Brave) run in roomd and need no exec
+  #   exec: [sudo, -n, -u, roomd-worker, --]   # argv prefix of every command tool call; roomd appends: sh -c <script>
+  #                                            # here a dedicated unprivileged user (a sudoers rule lets roomd's user run
+  #                                            # commands as it); or a container: [docker, exec, -i, roomd-sandbox];
+  #                                            # [env] runs as roomd itself (tests only)
+  #   workdir: /home/roomd-worker              # absolute path where exec runs; every command starts here
+  #   # output_max_chars: 16000                # longer tool output (commands, pages, results) keeps its start, or is paged
   #   # timeout: 30m                           # the task's run, and the most a bash call may take
   #   # A headless native agent may also list ask, with its own delegates_to
   #   # naming other headless agents: it hands them part of its task and
@@ -182,6 +186,18 @@ delegation:                                    # applies to every delegated task
 # Every task runs in a session (s_<n>): delegate and ask return it, and passing
 # it back continues that conversation with the same agent. Sessions unused for
 # 30 days are deleted at startup with their history.
+
+# The backend of the search tool. Required when an agent lists search;
+# ignored otherwise.
+# search:
+#   api: chatgpt                               # chatgpt (default): each search is one Responses call with the hosted web_search tool,
+#                                              # apart from the agent's own model (so it works after a fallback too); with auth: chatgpt
+#                                              # it counts against the subscription's limits, shared with the agents on that provider
+#   provider: chatgpt                          # a provider with api: responses
+#   model: "<model id>"
+#   # api: brave                               # or the Brave Search API, with a key from its dashboard:
+#   # base_url: https://api.search.brave.com/res/v1
+#   # key_env: ROOMD_SEARCH_KEY
 
 # LLM turn router (optional). With enabled: false, or with this
 # block left out, roomd uses the deterministic turn rules only.

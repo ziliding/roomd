@@ -321,15 +321,35 @@ pi's:
 | `write` | Writes a whole file, creating its parent directories. |
 | `edit` | Replaces `old` with `new` in a file; `old` must occur exactly once, otherwise the error names the number of matches. |
 | `bash` | Runs a command with `sh -c`; returns the exit code, stdout and stderr. `timeout` in seconds defaults to 120 and is capped by the agent's `timeout`. |
+| `fetch` | GETs an http(s) URL and returns its final URL, status, content type and text. HTML becomes text: scripts, styles and the head are dropped, blocks start new lines, and links keep their target as `text (url)`. Other text, JSON and XML come back as they are; other content types are refused. Text over `output_max_chars` is paged with `offset`. |
+| `search` | Searches the web through the backend in the top-level `search` block and returns up to 10 results (default 5), numbered, as title, URL and snippet; with `api: chatgpt`, the search model's short answer follows, marked as written by it. |
 
-- **Every call runs through `exec`.** roomd appends `sh -c <script>` to the
+- **Every command tool call runs through `exec`.** For `read`, `write`,
+  `edit` and `bash`, roomd appends `sh -c <script>` to the
   agent's `exec` argv prefix and runs that, so the command runs wherever the
-  prefix puts it: `[docker, exec, -i, roomd-sandbox]` (a container), `[sudo,
-  -u, worker, --]` (another user), a `bwrap` line. `exec` is required with
-  any workspace tool, because roomd's own user can read the deployment's
+  prefix puts it: `[sudo, -n, -u, roomd-worker, --]` (a dedicated user),
+  `[docker, exec, -i, roomd-sandbox]` (a container), a `bwrap` line. `exec`
+  is required with any of these four, because roomd's own user can read the deployment's
   tokens and keys. `[env]` runs commands as roomd itself, for tests only.
   Prefixes that re-parse their arguments as one shell line (`ssh`) are not
   supported. roomd checks at startup that the prefix's program exists.
+- **`fetch` and `search` run in roomd** and need no `exec`. `fetch`
+  connects only to public internet addresses: after DNS resolution, and on
+  every redirect, it refuses loopback, private, link-local, CGNAT
+  (100.64.0.0/10, which includes Tailscale), unspecified and multicast
+  addresses, and it ignores proxy variables, so a page cannot steer the
+  model to roomd's own services or the LAN. It reads at most 5 MiB, follows
+  at most 5 redirects and gives up after 30 seconds. Checks of local
+  services go through `bash` under `exec`.
+- **`search` has two backends.** `api: chatgpt` (the default) sends one
+  Responses call per search to the provider and model the `search` block
+  names, with the hosted `web_search` tool: the results are the sources the
+  answer cites, then the other sources it found. It does not depend on the
+  agent's own model, so it works after a fallback too. With `auth: chatgpt`
+  each search counts against the ChatGPT subscription's limits, shared
+  with every agent on that provider; when they run out, the tool says so
+  and the agent can still `fetch` known URLs. `api: brave` calls the Brave
+  Search API with a key from its dashboard and uses no model.
 - Every script starts with `cd` to `workdir` (an absolute path where `exec`
   runs the command); relative paths in tool calls are relative to it.
 - Output over `output_max_chars` (default 16000) keeps its first and last
@@ -362,14 +382,33 @@ agents:
     backend: native
     native: {provider: main, model: "<model id>", prompt_file: rules/worker-prompt.md}
     instructions_file: rules/worker.md
-    tools: [read, write, edit, bash]
+    tools: [read, write, edit, bash, fetch, search]
     exec: [docker, exec, -i, roomd-sandbox]
     workdir: /work
+search: {provider: chatgpt, model: "<model id>"}   # the search tool's backend (api: chatgpt)
 ```
 
 with a long-running container, for example `docker run -d --name
 roomd-sandbox -v /srv/roomd-work:/work <image with sh and your tools> sleep
 infinity`. The user that runs roomd needs to be able to run `docker exec`.
+
+For a helper that should see the host as an ordinary local account (disk
+usage, block devices, system units, world-readable files) without reading
+roomd's config, env file or database, run it as a dedicated user instead:
+
+```sh
+sudo useradd --create-home --shell /bin/bash roomd-worker
+echo '<roomd user> ALL=(roomd-worker) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/roomd-worker
+sudo chmod 440 /etc/sudoers.d/roomd-worker
+```
+
+with `exec: [sudo, -n, -u, roomd-worker, --]` and `workdir:
+/home/roomd-worker`. Keep roomd's config directory unreadable to other
+users (`chmod 700 ~/.config/roomd`), and leave `roomd-worker` out of the
+`docker` and `wheel` groups. sudo refuses to run under systemd's `NoNewPrivileges=yes`,
+and `PrivateTmp=yes` would give the commands roomd's private `/tmp`, so
+`deploy/roomd.service` leaves both off; turn them back on when no agent's
+`exec` uses `sudo`.
 
 #### Delegating to a seated agent
 
@@ -735,13 +774,15 @@ deploy/roomd.service        systemd user unit
     `get_delegate_result` and `cancel_delegate`, listed together, on a
     seated agent; `ask` on any native agent, seated or headless (with
     `get_delegate_result` and `cancel_delegate` optional beside it); the
-    workspace tools `read`, `write`, `edit` and `bash` on any native agent.
+    workspace tools `read`, `write`, `edit`, `bash`, `fetch` and `search` on
+    any native agent.
     Leave `tools` out for a bot that only chats. A hermes agent has no
     `tools`: Hermes runs its own.
-  - `exec`, `workdir`, `output_max_chars` with any workspace tool: the argv
-    prefix every tool call runs through (required), the absolute path each
-    call starts in (optional), and the most characters of output a tool
-    result carries (default 16000, at least 1000). See
+  - `exec`, `workdir` with `read`, `write`, `edit` or `bash`: the argv
+    prefix every command runs through (required), and the absolute path
+    each command starts in (optional). `output_max_chars` with any
+    workspace tool: the most characters of output a tool result carries
+    (default 16000, at least 1000). See
     [Headless native agents](#headless-native-agents).
   - `delegates_to`: the agents `delegate` and `ask` may name, required
     exactly when the agent has one of them. Each one is a headless agent,
@@ -761,6 +802,10 @@ deploy/roomd.service        systemd user unit
   (the most agents in one chain of delegate and ask calls, the first
   included; a call past it is refused in the tool result; default 3, at
   least 2).
+- **`search`:** the search tool's backend, required when an agent lists
+  `search` and ignored otherwise. `api: chatgpt` (default) with `provider`
+  (a provider with `api: responses`) and `model`; or `api: brave` with
+  `key_env` and `base_url` (default `https://api.search.brave.com/res/v1`).
 - **`router`:** `enabled`, `provider` (a provider with `api: chat`),
   `model`, `timeout`, `window`, `json_mode`, `log_file`.
 - **`tracing`:** `enabled`, `endpoint` (the collector's base URL; roomd
@@ -845,7 +890,7 @@ roomd refuses to start on:
   instructions files;
 - a `token_file` that is missing or holds no refresh token (checked when
   roomd starts, not by `--check`), or one file named by two providers;
-- an agent with workspace tools whose `exec` program is not on roomd's
+- an agent with command tools whose `exec` program is not on roomd's
   PATH (checked when roomd starts, not by `--check`);
 - an agent config that breaks a rule under `agents.<name>` above, a
   `delegates_to` cycle (the error names its agents), or a feature of a later
@@ -1036,9 +1081,11 @@ internal/checkin      check-in schedule: quiet hours, jitter, the opener's instr
 internal/media        inline images and MEDIA: tags out of replies; long-text splitting
 internal/agent        the backend contract: Run, Reply, Image, Backend, the error sentinels
 internal/hermes       backend hermes: Runs API client (start, poll, steer, stop); hermestest is a fake server
-internal/native       backend native: chat and Responses clients, ChatGPT token refresh, fallback, system message, session history, the tool loop;
+internal/native       backend native: chat and Responses clients, ChatGPT token refresh, fallback, system message, session history, the tool loop,
+                      the ChatGPT web search behind the search tool;
                       nativetest fakes /chat/completions, responsestest the Responses API and the token endpoint
-internal/tools        workspace tools (read, write, edit, bash), each call run through an exec prefix
+internal/tools        workspace tools: read, write, edit, bash (each run through an exec prefix), fetch and search
+                      (behind tools.Searcher: Brave here, the ChatGPT web search in native); bravetest fakes Brave
 internal/tasks        delegated tasks: sessions, delegate and ask, worker runs, polling, recovery after a restart, notices
 internal/hindsight    Hindsight HTTP client (recall, retain, banks)
 internal/memory       recall block and once-per-conversation retain

@@ -41,7 +41,7 @@ func newHeadless(t *testing.T, store *transcript.Store) *headlessFixture {
 		t.Cleanup(func() { store.Close() })
 	}
 	f := &headlessFixture{srv: nativetest.New(t), store: store, dir: t.TempDir(), ended: map[string]transcript.Task{}}
-	ws, err := tools.New(tools.Options{Tools: tools.Names, Exec: []string{"env"}, Workdir: f.dir, MaxTimeout: time.Minute})
+	ws, err := tools.New(tools.Options{Tools: tools.CommandTools, Exec: []string{"env"}, Workdir: f.dir, MaxTimeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestHeadlessTaskEndToEnd(t *testing.T) {
 	if !strings.HasPrefix(sys, "You are a careful helper.\n\nWork in the current directory.\n\n"+headless) || sys != reqs[2].Messages[0].Content {
 		t.Fatalf("system message %q", sys)
 	}
-	if !slices.Equal(first.Tools, tools.Names) {
+	if !slices.Equal(first.Tools, tools.CommandTools) {
 		t.Fatalf("tools offered %v, want the workspace tools only", first.Tools)
 	}
 	if u := first.Messages[1]; u.Role != "user" || u.Content != "Write a todo note.\n\nRequested by Alex in a chat with Eve." {

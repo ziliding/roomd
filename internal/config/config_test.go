@@ -242,15 +242,30 @@ func TestExampleHeadlessNativeGeneralLoads(t *testing.T) {
 	// Keep the Hermes general's leading comment out of the way: cut from its
 	// key to the commented block.
 	edited := s[:start+1] + strings.Join(native, "\n") + s[end:]
+	// Its search tool needs the commented search block too, and that block's
+	// commented chatgpt provider.
+	uncomment := func(s, start, prefix string) string {
+		i := strings.Index(s, start)
+		if i < 0 {
+			t.Fatalf("the example no longer has %q", start)
+		}
+		j := i + 1 + strings.Index(s[i+1:], "\n\n")
+		return s[:i] + strings.ReplaceAll(s[i:j], "\n"+prefix+"# ", "\n"+prefix) + s[j:]
+	}
+	edited = uncomment(edited, "\n# search:\n", "")
+	edited = uncomment(edited, "\n  # chatgpt:", "  ")
 	path := filepath.Join(t.TempDir(), "roomd.example.yaml")
 	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	c, _ := loadExample(t, path)
 	g := c.Agents["general"]
-	if g == nil || g.Backend != BackendNative || g.Seated() || len(g.WorkspaceTools()) != 4 || g.Exec[0] != "docker" || g.Workdir != "/work" ||
+	if g == nil || g.Backend != BackendNative || g.Seated() || len(g.WorkspaceTools()) != 6 || g.Exec[0] != "sudo" || g.Workdir != "/home/roomd-worker" ||
 		!strings.Contains(g.Native.Prompt, "headless helper") {
 		t.Fatalf("general %+v", g)
+	}
+	if c.Search.API != SearchChatGPT || c.Search.P == nil || c.Search.P.Auth != AuthChatGPT {
+		t.Fatalf("search %+v", c.Search)
 	}
 }
 

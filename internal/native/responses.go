@@ -92,8 +92,9 @@ type respRequest struct {
 	Model             string     `json:"model"`
 	Stream            bool       `json:"stream"`
 	Input             []respItem `json:"input"`
-	Tools             []respTool `json:"tools,omitempty"`
+	Tools             []any      `json:"tools,omitempty"` // respTool, or a hosted tool such as {"type": "web_search"}
 	ToolChoice        string     `json:"tool_choice"`
+	Include           []string   `json:"include,omitempty"`
 	ParallelToolCalls bool       `json:"parallel_tool_calls"`
 	Store             bool       `json:"store"`
 	Temperature       *float64   `json:"temperature,omitempty"`
@@ -141,27 +142,37 @@ func (c *ResponsesClient) call(ctx context.Context, msgs []Message, tools []Tool
 		req.Tools = append(req.Tools, respTool{Type: "function", Name: t.Function.Name,
 			Description: t.Function.Description, Parameters: t.Function.Parameters})
 	}
-	body, err := json.Marshal(req)
+	out, err := c.post(ctx, req)
 	if err != nil {
 		return Answer{}, err
 	}
-	ans, token, err := c.send(ctx, body)
+	return out.answer(), nil
+}
+
+// post sends req, refreshing a rejected ChatGPT token once, and returns the
+// response object.
+func (c *ResponsesClient) post(ctx context.Context, req respRequest) (respOutput, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return respOutput{}, err
+	}
+	out, token, err := c.send(ctx, body)
 	var ae *APIError
 	if c.Auth != nil && errors.As(err, &ae) && ae.Status == http.StatusUnauthorized {
 		if rerr := c.Auth.Rejected(ctx, token); rerr != nil {
-			return Answer{}, rerr
+			return respOutput{}, rerr
 		}
-		ans, _, err = c.send(ctx, body)
+		out, _, err = c.send(ctx, body)
 	}
-	return ans, err
+	return out, err
 }
 
 // send posts body once; token is the access token it used ("" without Auth).
-func (c *ResponsesClient) send(ctx context.Context, body []byte) (ans Answer, token string, err error) {
+func (c *ResponsesClient) send(ctx context.Context, body []byte) (out respOutput, token string, err error) {
 	url := strings.TrimRight(c.BaseURL, "/") + "/responses"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return Answer{}, "", err
+		return respOutput{}, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -169,7 +180,7 @@ func (c *ResponsesClient) send(ctx context.Context, body []byte) (ans Answer, to
 	if c.Auth != nil {
 		var account string
 		if token, account, err = c.Auth.Token(ctx); err != nil {
-			return Answer{}, "", err
+			return respOutput{}, "", err
 		}
 		if account != "" {
 			req.Header.Set("ChatGPT-Account-ID", account)
@@ -180,18 +191,15 @@ func (c *ResponsesClient) send(ctx context.Context, body []byte) (ans Answer, to
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return Answer{}, token, err
+		return respOutput{}, token, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return Answer{}, token, apiError(resp.StatusCode, raw)
+		return respOutput{}, token, apiError(resp.StatusCode, raw)
 	}
 	r, err := readResponse(resp)
-	if err != nil {
-		return Answer{}, token, err
-	}
-	return r.answer(), token, nil
+	return r, token, err
 }
 
 // respOutput is a Responses API response object, as far as roomd reads it.
@@ -210,15 +218,34 @@ type respOutput struct {
 }
 
 type outItem struct {
-	Type    string `json:"type"`
+	Type    string `json:"type"` // message | function_call | web_search_call | reasoning
 	Content []struct {
-		Type    string `json:"type"` // output_text | refusal
-		Text    string `json:"text"`
-		Refusal string `json:"refusal"`
+		Type        string       `json:"type"` // output_text | refusal
+		Text        string       `json:"text"`
+		Refusal     string       `json:"refusal"`
+		Annotations []annotation `json:"annotations"`
 	} `json:"content"`
 	CallID    string `json:"call_id"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
+	// Action is a web_search_call's search, with its sources when the
+	// request included web_search_call.action.sources.
+	Action *struct {
+		Query   string `json:"query"`
+		Sources []struct {
+			URL   string `json:"url"`
+			Title string `json:"title"`
+		} `json:"sources"`
+	} `json:"action"`
+}
+
+// annotation marks a span of output text; a url_citation names its source.
+type annotation struct {
+	Type       string `json:"type"`
+	URL        string `json:"url"`
+	Title      string `json:"title"`
+	StartIndex int    `json:"start_index"`
+	EndIndex   int    `json:"end_index"`
 }
 
 type respErr struct {

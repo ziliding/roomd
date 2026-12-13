@@ -89,6 +89,35 @@ func TestAgentsAcceptAsk(t *testing.T) {
 	}
 }
 
+// fetch and search need no exec. search's backend is the top-level search
+// block: api chatgpt (the default) names a Responses provider and a model;
+// api brave reads its key, and its base_url defaults to Brave's.
+func TestAgentsAcceptWebTools(t *testing.T) {
+	yaml := strings.Replace(agentsBase, "    backend: hermes\n    hermes: {base_url: \"http://127.0.0.1:8642/p/worker\", key_env: K_WORKER}\n",
+		"    backend: native\n    native: {provider: main, model: m, prompt_file: p.md}\n    tools: [fetch, search]\n", 1)
+	brave := yaml + "search: {api: brave, key_env: K_SEARCH}\n"
+	chatgpt := strings.Replace(yaml, "providers:\n", "providers:\n  gpt: {api: responses, base_url: \"https://api.example.com/v1\", key_env: K_MAIN}\n", 1) +
+		"search: {provider: gpt, model: searcher}\n"
+	c, err := Parse([]byte(chatgpt), env(agentsEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Search.API != SearchChatGPT || c.Search.P != c.Providers["gpt"] || c.Search.Model != "searcher" {
+		t.Fatalf("chatgpt search %+v", c.Search)
+	}
+	c, err = Parse([]byte(brave), env(map[string]string{"K_MAIN": "km", "T_ADA": "ta", "K_ADA": "ka", "T_EVE": "te", "K_SEARCH": "ks"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := c.Agents["general"]
+	if !slices.Equal(gen.WorkspaceTools(), []string{"fetch", "search"}) || gen.OutputMaxChars != DefaultOutputMaxChars || len(gen.Exec) != 0 {
+		t.Fatalf("general %+v", gen)
+	}
+	if c.Search.API != SearchBrave || c.Search.BaseURL != DefaultBraveBaseURL || c.Search.Key != "ks" {
+		t.Fatalf("search %+v", c.Search)
+	}
+}
+
 // Each validation rule of docs/design/agents.md, and each feature of a
 // later phase, has a config that fails with an error naming it.
 func TestAgentsRejects(t *testing.T) {
@@ -133,8 +162,25 @@ func TestAgentsRejects(t *testing.T) {
 		{"hermes agent without block", r(genHermes, "    backend: hermes\n"), "agents.general.hermes is required"},
 		{"unknown backend", r("    backend: native\n", "    backend: pi\n"), `backend "pi" must be hermes or native`},
 		{"workspace tool without exec", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, bash]\n"), "bash need exec"},
-		{"exec without workspace tools", r(eveTargets, eveTargets+"    exec: [env]\n"), "exec, workdir and output_max_chars are for the workspace tools"},
-		{"workdir without workspace tools", r(eveTargets, eveTargets+"    workdir: /work\n"), "exec, workdir and output_max_chars are for the workspace tools"},
+		{"exec without command tools", r(eveTargets, eveTargets+"    exec: [env]\n"), "exec and workdir are for the command tools"},
+		{"workdir without command tools", r(eveTargets, eveTargets+"    workdir: /work\n"), "exec and workdir are for the command tools"},
+		{"exec with only web tools", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, fetch]\n    exec: [env]\n"),
+			"exec and workdir are for the command tools"},
+		{"output_max_chars without workspace tools", r(eveTargets, eveTargets+"    output_max_chars: 5000\n"), "output_max_chars is for the workspace tools"},
+		{"search without a search block", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, search]\n"),
+			"agents.eve.tools: search needs the top-level search block"},
+		{"search with an unknown api", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, search]\n") + "search: {api: bing, key_env: K_MAIN}\n",
+			`search.api "bing" must be chatgpt or brave`},
+		{"search key not set", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, search]\n") + "search: {api: brave, key_env: K_SEARCH}\n",
+			"search.key_env: environment variable K_SEARCH is not set"},
+		{"chatgpt search on a chat provider", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, search]\n") + "search: {provider: main, model: m}\n",
+			`search.provider "main" must use api: responses`},
+		{"chatgpt search without a model", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, search]\n") + "search: {provider: main}\n",
+			"search.model is required with api: chatgpt"},
+		{"chatgpt search with a brave key", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, search]\n") + "search: {provider: main, model: m, key_env: K_MAIN}\n",
+			"base_url and key_env are for api: brave"},
+		{"brave search with a model", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, search]\n") + "search: {api: brave, model: m, key_env: K_MAIN}\n",
+			"provider and model are for api: chatgpt"},
 		{"relative workdir", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, bash]\n    exec: [env]\n    workdir: work\n"),
 			`workdir "work" must be an absolute path`},
 		{"empty exec program", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, bash]\n    exec: [\"\"]\n"), "the first element is the program"},

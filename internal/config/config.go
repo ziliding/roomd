@@ -316,6 +316,8 @@ type Config struct {
 	CheckIn    CheckIn           `yaml:"check_in"`
 	Encryption Encryption        `yaml:"encryption"`
 	Tracing    Tracing           `yaml:"tracing"`
+	// Search is the web search API behind the search tool.
+	Search Search `yaml:"search"`
 
 	// LegacyKeys names the old-shape keys that Parse converted: bots,
 	// workers, tasks and the keys inside them, and an inline base_url or
@@ -323,6 +325,31 @@ type Config struct {
 	// current shape. roomd logs them once at startup.
 	LegacyKeys []string `yaml:"-"`
 }
+
+// Search is the backend the search tool calls. It is required, and
+// validated, when an agent lists search; otherwise it is ignored.
+type Search struct {
+	API string `yaml:"api"` // chatgpt (default) | brave
+	// Provider (a provider with api: responses) and Model run each search
+	// with api: chatgpt.
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+	// BaseURL and KeyEnv are the Brave Search API's, with api: brave.
+	BaseURL string `yaml:"base_url"` // default DefaultBraveBaseURL
+	KeyEnv  string `yaml:"key_env"`
+
+	P   *Provider `yaml:"-"` // the provider Provider names
+	Key string    `yaml:"-"` // resolved from KeyEnv
+}
+
+// Search backends.
+const (
+	SearchChatGPT = "chatgpt"
+	SearchBrave   = "brave"
+)
+
+// DefaultBraveBaseURL is search.base_url for api brave.
+const DefaultBraveBaseURL = "https://api.search.brave.com/res/v1"
 
 // Tracing exports OpenTelemetry spans over OTLP/HTTP (internal/tracing).
 // With Enabled false (or the block absent) nothing here is validated and no

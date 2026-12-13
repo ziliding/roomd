@@ -2,7 +2,9 @@
 // api: responses and auth: chatgpt reaches: the Responses API
 // (POST /responses, answered as a server-sent event stream) and the OAuth
 // token endpoint that refreshes a ChatGPT sign-in. Both record every request
-// and answer with what the test's Handle returns.
+// and answer with what the test's Handle returns. A reply may carry a
+// web_search_call item and url_citation annotations, as the hosted
+// web_search tool produces.
 package responsestest
 
 import (
@@ -12,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +31,9 @@ type Request struct {
 	Model           string
 	Messages        []nativetest.Message
 	Tools           []string // the offered function names, in order
+	HostedTools     []string // the types of the offered hosted tools (web_search), in order
+	ToolChoice      string
+	Include         []string
 	Stream, Store   bool
 	PromptCacheKey  string
 	Temperature     *float64
@@ -48,6 +54,27 @@ type Reply struct {
 	FailCode                  string
 	Status                    int
 	Body                      string
+	// WebSearch, when set, comes first in the output as a web_search_call
+	// item. Citations become url_citation annotations on Content.
+	WebSearch *WebSearch
+	Citations []Citation
+}
+
+// WebSearch is a web_search_call item: the query searched and the sources
+// it found (sent when the request includes web_search_call.action.sources).
+type WebSearch struct {
+	Query   string
+	Sources []Source
+}
+
+// Source is one web_search_call source.
+type Source struct{ URL, Title string }
+
+// Citation is a url_citation annotation over Content[Start:End]
+// (character indices).
+type Citation struct {
+	URL, Title string
+	Start, End int
 }
 
 // Server is the fake Responses API. Set Handle before the first request.
@@ -111,15 +138,22 @@ func (s *Server) serve(w http.ResponseWriter, hr *http.Request) {
 			Type string `json:"type"`
 			Name string `json:"name"`
 		} `json:"tools"`
+		ToolChoice string   `json:"tool_choice"`
+		Include    []string `json:"include"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	req := Request{Model: body.Model, Stream: body.Stream, Store: body.Store, PromptCacheKey: body.PromptCacheKey,
-		Temperature: body.Temperature, MaxOutputTokens: body.MaxOutputTokens, Header: hr.Header.Clone(), Raw: raw}
+		Temperature: body.Temperature, MaxOutputTokens: body.MaxOutputTokens, Header: hr.Header.Clone(), Raw: raw,
+		ToolChoice: body.ToolChoice, Include: body.Include}
 	for _, t := range body.Tools {
-		req.Tools = append(req.Tools, t.Name)
+		if t.Type == "function" {
+			req.Tools = append(req.Tools, t.Name)
+		} else {
+			req.HostedTools = append(req.HostedTools, t.Type)
+		}
 	}
 	for _, it := range body.Input {
 		switch it.Type {
@@ -177,10 +211,26 @@ func (s *Server) serve(w http.ResponseWriter, hr *http.Request) {
 		return
 	}
 	var output []map[string]any
+	if ws := reply.WebSearch; ws != nil {
+		action := map[string]any{"type": "search", "query": ws.Query}
+		if slices.Contains(req.Include, "web_search_call.action.sources") {
+			var sources []map[string]any
+			for _, src := range ws.Sources {
+				sources = append(sources, map[string]any{"type": "url", "url": src.URL, "title": src.Title})
+			}
+			action["sources"] = sources
+		}
+		output = append(output, map[string]any{"type": "web_search_call", "id": "ws_1", "status": "completed", "action": action})
+	}
 	if reply.Content != "" {
 		event(map[string]any{"type": "response.output_text.delta", "delta": reply.Content})
+		annotations := []map[string]any{}
+		for _, c := range reply.Citations {
+			annotations = append(annotations, map[string]any{"type": "url_citation", "url": c.URL, "title": c.Title,
+				"start_index": c.Start, "end_index": c.End})
+		}
 		output = append(output, map[string]any{"type": "message", "role": "assistant", "status": "completed",
-			"content": []map[string]any{{"type": "output_text", "text": reply.Content}}})
+			"content": []map[string]any{{"type": "output_text", "text": reply.Content, "annotations": annotations}}})
 	}
 	for _, c := range reply.ToolCalls {
 		output = append(output, map[string]any{"type": "function_call", "id": "fc_" + c.ID, "call_id": c.ID,

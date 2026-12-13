@@ -326,8 +326,14 @@ func newNative(cfg *config.Config, mods *models, a *config.Agent, forTasks bool,
 		o.Tasks = mgr
 	}
 	if ws := a.WorkspaceTools(); len(ws) > 0 {
-		set, err := tools.New(tools.Options{Tools: ws, Exec: a.Exec, Workdir: a.Workdir,
-			MaxTimeout: maxTimeout, OutputMaxChars: a.OutputMaxChars})
+		to := tools.Options{Tools: ws, Exec: a.Exec, Workdir: a.Workdir,
+			MaxTimeout: maxTimeout, OutputMaxChars: a.OutputMaxChars}
+		if a.Has(config.ToolSearch) {
+			if to.Search, err = mods.searcher(cfg.Search); err != nil {
+				return nil, fmt.Errorf("search: %w", err)
+			}
+		}
+		set, err := tools.New(to)
 		if err != nil {
 			return nil, fmt.Errorf("agents.%s: %w", a.Name, err)
 		}
@@ -365,6 +371,33 @@ func (m *models) model(p *config.Provider, model string, temperature *float64, m
 	c := native.NewResponsesClient(p.BaseURL, p.Key, auth, model)
 	c.Temperature, c.MaxTokens = temperature, maxTokens
 	return c, nil
+}
+
+// searcher returns the search tool's backend for the search block.
+func (m *models) searcher(s config.Search) (tools.Searcher, error) {
+	if s.API == config.SearchBrave {
+		return tools.Brave{BaseURL: s.BaseURL, Key: s.Key}, nil
+	}
+	c, err := m.model(s.P, s.Model, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	return webSearcher{c.(*native.ResponsesClient)}, nil
+}
+
+// webSearcher is the ChatGPT web search as a tools.Searcher.
+type webSearcher struct{ c *native.ResponsesClient }
+
+func (w webSearcher) Search(ctx context.Context, query string, count int) (tools.SearchReply, error) {
+	r, err := w.c.WebSearch(ctx, query, count)
+	if err != nil {
+		return tools.SearchReply{}, err
+	}
+	reply := tools.SearchReply{Answer: r.Answer}
+	for _, x := range r.Results {
+		reply.Results = append(reply.Results, tools.SearchResult{Title: x.Title, URL: x.URL, Snippet: x.Snippet})
+	}
+	return reply, nil
 }
 
 // buildRooms builds each room's cast, rules, turn engine and memory from the

@@ -22,7 +22,7 @@
 //     ask, get_delegate_result, cancel_delegate; see internal/tasks), with
 //     the agents it may name. An ask call waits for the task inside the
 //     tool call. An agent with a Workspace is offered its tools too
-//     (internal/tools: read, write, edit, bash). A run calls the model, runs
+//     (internal/tools: read, write, edit, bash, fetch, search). A run calls the model, runs
 //     the tool calls it asks for, and calls it again, at most MaxToolRounds
 //     times in all. If the
 //     last allowed answer still asks for tools, its text is the reply
@@ -51,6 +51,10 @@
 //     internal/tracing); a call sent to a fallback records roomd.fallback=true
 //     on its llm span. Delegate links its task to the tool span; an ask
 //     task's span is the tool span's child.
+//   - ResponsesClient.WebSearch is the search tool's chatgpt backend: one
+//     Responses call with the hosted web_search tool and the query as the
+//     only user message, apart from any session. Its results are the
+//     answer's citations, then the other sources the search found.
 package native
 
 import (

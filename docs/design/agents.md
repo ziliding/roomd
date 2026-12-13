@@ -284,8 +284,66 @@ deployment's tokens and keys. Every command starts in `workdir`.
   context.
 - Prefixes that re-parse their arguments as a shell line (`ssh`) are not
   supported in v1; see "Open questions".
-- `fetch` and `search` are later tools in the same package; see "Open
-  questions".
+- `fetch` and `search` (below) are in the same package but run in roomd's
+  own process, without `exec`.
+
+### Web tools
+
+| Tool | Parameters | Does |
+|---|---|---|
+| `fetch` | `url`, `offset` (character, from 0) | GETs an http(s) URL and returns its final URL, status, content type and text. HTML becomes text in roomd: scripts, styles and the head are dropped, block elements end lines, and a link keeps its target as `text (url)`. Other `text/*`, JSON and XML bodies are returned as they are; any other content type is an error naming it. |
+| `search` | `query`, `count` (default 5, most 10) | Asks the search API configured under `search` and returns the results, numbered, as title, URL and snippet. |
+
+- They need no `exec`: they run no command and read nothing on the host.
+  `exec` and `workdir` stay required only with `read`, `write`, `edit`
+  and `bash`.
+- `fetch` connects only to public addresses. Its dialer refuses loopback,
+  private (RFC 1918 and fc00::/7), link-local, CGNAT (100.64.0.0/10),
+  unspecified and multicast addresses after DNS resolution, for every
+  redirect as well, and it ignores proxy environment variables. This keeps
+  a model, or a page that instructs it, away from the services on roomd's
+  host and network (Hermes, Hindsight, Phoenix, the homeserver). Work on
+  those goes through `bash`, under the `exec` prefix.
+- `fetch` reads at most 5 MiB of a body, follows at most 5 redirects and
+  gives up after 30 seconds. Text over `output_max_chars` is cut at that
+  length, and the result names the `offset` that continues it; a call with
+  `offset` fetches the page again.
+- `search` asks one of two backends, chosen by the top-level `search`
+  block (the key or sign-in is the deployment's, not an agent's):
+
+  ```yaml
+  search:
+    api: chatgpt                # the default
+    provider: chatgpt           # a provider with api: responses
+    model: "<model id>"
+  # or
+  search:
+    api: brave
+    base_url: https://api.search.brave.com/res/v1   # default
+    key_env: ROOMD_SEARCH_KEY
+  ```
+
+  - `api: chatgpt` sends one Responses call per search, apart from the
+    agent's own model: a developer message asking for a short cited
+    answer, the query as the user message, the hosted
+    `{"type": "web_search"}` tool with `tool_choice: required`, and
+    `include: ["web_search_call.action.sources"]`. The results are the
+    answer's `url_citation` annotations (title, URL, the answer text around
+    the citation as snippet) followed by the `web_search_call` sources not
+    already cited, with OpenAI's `utm_source=openai` removed. The answer
+    itself is returned after the results, marked as written by the search
+    model. A response without a `web_search_call` is an error. With a
+    ChatGPT sign-in this uses the subscription's limits, shared with every
+    agent on that provider; it works the same when the calling agent has
+    fallen back to another provider.
+  - `api: brave` calls the Brave Search API (`GET {base_url}/web/search`,
+    key in the `X-Subscription-Token` header) and returns its results.
+  - `internal/tools` holds the formatting and the Brave client; it does not
+    import `native`, so `cmd/roomd` hands it the ChatGPT searcher through
+    the `tools.Searcher` interface.
+
+  An agent that lists `search` needs this block; its provider or key is
+  resolved at startup.
 
 ## Sessions
 
@@ -647,7 +705,22 @@ Done, with these decisions beyond the text above:
 
 **7. Hermes workers retired.** The remaining Hermes workers move to native
 agents, one at a time, each kept switchable by one line until the native
-one has run for a while.
+one has run for a while. The Hermes worker `general` ran its terminal on
+the host as the deployment's own user, and its tasks were host checks
+(`df`, `lsblk`), files and web lookups. Its native replacement:
+
+- adds the web tools (`fetch`, `search`) above, so a lookup needs no
+  `curl` from `bash`;
+- runs `read`, `write`, `edit` and `bash` as a dedicated unprivileged host
+  user through `exec: [sudo, -n, -u, <user>, --]`, with a sudoers rule that
+  lets roomd's user run commands as that user only. The user sees the host
+  as any local account does (disk usage, block devices, system units,
+  world-readable files, `/tmp`) and cannot read roomd's config, its env
+  file or its database, or use Docker.
+
+When no Hermes agent is left in the config, a later change removes
+`internal/hermes` and the `hermes` blocks and gives `hermes_timeout`, which
+also bounds native runs, a name that does not mention Hermes.
 
 Phase 5 of native-backend.md (persona tuning) touches only the seated
 agents' prompts and can run before, between or after these.
@@ -658,8 +731,6 @@ agents' prompts and can run before, between or after these.
   remote side, so the appended script needs quoting there and nowhere
   else. Either a `remote: ssh` mode that quotes, or a small agent on the
   remote host that reads the script from stdin.
-- **`fetch` and `search`.** Which search API; whether `fetch` returns
-  HTML converted to text in roomd or leaves that to `bash` with `curl`.
 - **Skills.** A directory of Markdown files whose names and one-line
   descriptions go into the tool block, read with `read` when the task
   needs one. Nothing in the prompt asks the agent to read them all.

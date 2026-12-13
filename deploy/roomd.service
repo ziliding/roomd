@@ -15,8 +15,14 @@ EnvironmentFile=%h/.config/roomd/roomd.env
 ExecStart=%h/.local/bin/roomd -config %h/.config/roomd/roomd.yaml
 Restart=on-failure
 RestartSec=5
-NoNewPrivileges=yes
-PrivateTmp=yes
+# NoNewPrivileges=yes and PrivateTmp=yes harden the unit, but an agent
+# whose exec runs commands as another user through sudo needs neither:
+# sudo refuses to run under NoNewPrivileges, and with PrivateTmp its
+# commands would see roomd's private /tmp instead of the host's. They are
+# off here for exec: [sudo, -n, -u, roomd-worker, --]; turn them on when
+# no agent's exec uses sudo.
+# NoNewPrivileges=yes
+# PrivateTmp=yes
 
 [Install]
 WantedBy=default.target
