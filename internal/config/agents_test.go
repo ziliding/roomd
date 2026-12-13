@@ -1,0 +1,171 @@
+package config
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+// agentsBase is an agents-shape config: a seated Hermes agent, a seated
+// native agent that delegates, and a headless Hermes agent.
+const agentsBase = `
+homeserver: http://127.0.0.1:8008
+user: "@alex:example.com"
+rooms: ["!abc:example.com"]
+providers:
+  main: {base_url: "https://api.example.com/v1", key_env: K_MAIN}
+agents:
+  ada:
+    display: Ada
+    seat: {mxid: "@ada:example.com", access_token_env: T_ADA}
+    hermes: {base_url: "http://127.0.0.1:8642/p/ada", key_env: K_ADA}
+  eve:
+    display: Eve
+    seat: {mxid: "@eve:example.com", access_token_env: T_EVE}
+    backend: native
+    native: {provider: main, model: flash, prompt_file: personas/eve.md}
+    tools: [delegate, get_delegate_result, cancel_delegate]
+    delegates_to: [general]
+  general:
+    description: Looks things up.
+    backend: hermes
+    hermes: {base_url: "http://127.0.0.1:8642/p/worker", key_env: K_WORKER}
+    instructions_file: rules/worker.md
+`
+
+var agentsEnv = map[string]string{"K_MAIN": "km", "T_ADA": "ta", "K_ADA": "ka", "T_EVE": "te", "K_WORKER": "kw"}
+
+func TestAgentsShape(t *testing.T) {
+	c, err := Parse([]byte(agentsBase), env(agentsEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(c.SeatedNames(), []string{"ada", "eve"}) || !slices.Equal(c.HeadlessNames(), []string{"general"}) {
+		t.Fatalf("seated %v headless %v", c.SeatedNames(), c.HeadlessNames())
+	}
+	if len(c.LegacyKeys) != 0 {
+		t.Fatalf("legacy keys %q for an agents-shape config", c.LegacyKeys)
+	}
+	if !slices.Equal(c.Rooms[0].Bots, []string{"ada", "eve"}) {
+		t.Fatalf("default cast %v, want the seated agents", c.Rooms[0].Bots)
+	}
+	ada, eve, gen := c.Agents["ada"], c.Agents["eve"], c.Agents["general"]
+	if ada.Backend != BackendHermes || ada.Seat.AccessToken != "ta" || ada.Hermes.Key != "ka" || ada.Timeout != 0 || ada.MaxOpenTasks != 0 {
+		t.Fatalf("ada %+v", ada)
+	}
+	if eve.Native.P != c.Providers["main"] || eve.Native.P.Key != "km" || eve.Native.P.API != APIChat || eve.MaxOpenTasks != DefaultMaxOpenTasks ||
+		eve.Native.MaxToolRounds != DefaultMaxToolRounds {
+		t.Fatalf("eve %+v native %+v", eve, eve.Native)
+	}
+	if gen.Seated() || gen.Hermes.Key != "kw" || gen.Timeout != DefaultAgentTimeout || gen.Name != "general" {
+		t.Fatalf("general %+v", gen)
+	}
+	if c.Delegation.MaxDepth != DefaultMaxDepth {
+		t.Fatalf("delegation %+v", c.Delegation)
+	}
+}
+
+// Each validation rule of docs/design/agents.md, and each feature of a
+// later phase, has a config that fails with an error naming it.
+func TestAgentsRejects(t *testing.T) {
+	r := func(old, new string) string {
+		if !strings.Contains(agentsBase, old) {
+			t.Fatalf("fixture has no %q", old)
+		}
+		return strings.Replace(agentsBase, old, new, 1)
+	}
+	const eveTools = "    tools: [delegate, get_delegate_result, cancel_delegate]\n"
+	const eveTargets = "    delegates_to: [general]\n"
+	const genHermes = "    backend: hermes\n    hermes: {base_url: \"http://127.0.0.1:8642/p/worker\", key_env: K_WORKER}\n"
+	tests := []struct{ name, yaml, wantErr string }{
+		// names, seats and descriptions
+		{"bad agent name", r("  general:", "  General:"), `agent name "General" must match`},
+		{"headless agent in a room", r(`rooms: ["!abc:example.com"]`, `rooms: [{id: "!abc:example.com", bots: [ada, general]}]`),
+			`bots: "general" has no seat`},
+		{"headless notifier", r(`rooms: ["!abc:example.com"]`, `rooms: [{id: "!abc:example.com", notifier: general}]`), `notifier: "general" has no seat`},
+		{"seat without display", r("    display: Ada\n", ""), "agents.ada.display is required with a seat"},
+		{"bad mxid", r(`"@ada:example.com"`, "ada"), "agents.ada.seat.mxid"},
+		{"no seated agent", strings.Replace(r(`    seat: {mxid: "@ada:example.com", access_token_env: T_ADA}`, "    instructions_file: rules/x.md"),
+			`    seat: {mxid: "@eve:example.com", access_token_env: T_EVE}`, "", 1), "at least one agent with a seat"},
+		{"target without description", r("    description: Looks things up.\n", ""), "agents.general.description is required"},
+		{"headless without instructions", r("    instructions_file: rules/worker.md\n", ""), "agents.general.instructions_file is required"},
+		// tools and delegates_to
+		{"unknown tool", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, fly]\n"), `tools: "fly" is not a tool`},
+		{"tool twice", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, delegate]\n"), `tools lists "delegate" twice`},
+		{"delegate without a seat", r(genHermes, "    tools: [delegate]\n    delegates_to: [ada]\n"+genHermes), "delegate needs a seat"},
+		{"get result without delegate", r(eveTools+eveTargets, "    tools: [get_delegate_result]\n"), "get_delegate_result and cancel_delegate need delegate or ask"},
+		{"delegate alone", r(eveTools, "    tools: [delegate]\n"), "also lists get_delegate_result and cancel_delegate"},
+		{"delegate without targets", r(eveTargets, ""), "delegates_to is required with delegate or ask"},
+		{"targets without delegate", r(eveTools, ""), "delegates_to needs delegate or ask"},
+		{"undefined target", r(eveTargets, "    delegates_to: [general, nobody]\n"), `delegates_to: "nobody" is not defined`},
+		{"target twice", r(eveTargets, "    delegates_to: [general, general]\n"), `delegates_to lists "general" twice`},
+		{"max_open_tasks without delegate", r("    display: Ada\n", "    display: Ada\n    max_open_tasks: 2\n"), "max_open_tasks"},
+		{"cycle", r(eveTargets, "    delegates_to: [general, eve]\n"), "delegates_to forms a cycle: eve → eve"},
+		// backends
+		{"hermes agent with tools", r(genHermes, genHermes+"    tools: [get_delegate_result]\n"), "a hermes agent has no tools"},
+		{"hermes agent with delegates_to", r(genHermes, genHermes+"    delegates_to: [ada]\n"), "a hermes agent has no tools, delegates_to"},
+		{"hermes agent with native block", r(genHermes, genHermes+"    native: {provider: main, model: m, prompt_file: p.md}\n"), "a native block needs backend: native"},
+		{"native agent with hermes block", r("    backend: native\n", "    backend: native\n    hermes: {base_url: http://x, key_env: K_ADA}\n"), "not a hermes block"},
+		{"hermes agent without block", r(genHermes, "    backend: hermes\n"), "agents.general.hermes is required"},
+		{"unknown backend", r("    backend: native\n", "    backend: pi\n"), `backend "pi" must be hermes or native`},
+		{"workspace tool without exec", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, bash]\n"), "bash need exec"},
+		{"exec without workspace tools", r(eveTargets, eveTargets+"    exec: [env]\n"), "exec and workdir are for the workspace tools"},
+		// providers
+		{"undefined provider", r("provider: main", "provider: other"), `native.provider "other" is not defined`},
+		{"provider without key", r(", key_env: K_MAIN}", "}"), "providers.main.key_env is required"},
+		{"provider bad url", r(`base_url: "https://api.example.com/v1"`, "base_url: api"), "providers.main.base_url"},
+		{"unknown api", r("  main: {", "  main: {api: grpc, "), `providers.main.api "grpc"`},
+		{"chatgpt auth on chat api", r("  main: {", "  main: {auth: chatgpt, token_file: t.json, "), "auth: chatgpt needs api: responses"},
+		{"chatgpt auth without token file", r("  main: {", "  main: {api: responses, auth: chatgpt, "), "auth: chatgpt needs token_file"},
+		{"token file with key env", r("  main: {", "  main: {api: responses, auth: chatgpt, token_file: t.json, "), "a provider with token_file has no key_env"},
+		{"token file without auth", r("  main: {", "  main: {token_file: t.json, "), "token_file needs auth: chatgpt"},
+		{"fallback to undefined provider", r("prompt_file: personas/eve.md}", "prompt_file: personas/eve.md, fallback: {provider: other, model: m}}"),
+			`fallback.provider "other" is not defined`},
+		{"fallback without model", r("prompt_file: personas/eve.md}", "prompt_file: personas/eve.md, fallback: {provider: main}}"), "fallback.model is required"},
+		// delegation
+		{"max depth 1", agentsBase + "delegation: {max_depth: 1}\n", "delegation.max_depth must be at least 2"},
+		{"inline over max", agentsBase + "delegation: {result_inline_chars: 9000}\n", "result_inline_chars <= result_max_chars"},
+		{"old tasks key in agents shape", agentsBase + "tasks: {poll_every: 2s}\n", "mixes the old shape (tasks) with the agents shape (providers, agents)"},
+		{"old bots key in agents shape", agentsBase + "bots: {}\n", "mixes the old shape (bots)"},
+		// later phases
+		{"headless native agent", r(genHermes, "    backend: native\n    native: {provider: main, model: m, prompt_file: p.md}\n"),
+			"agents.general: a native agent without a seat arrives in phase 3"},
+		{"workspace tool", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, read]\n    exec: [env]\n"),
+			"the workspace tools (read) arrives in phase 3"},
+		{"ask", r(eveTools, "    tools: [ask]\n"), "agents.eve.tools: ask arrives in phase 4"},
+		{"responses api", r("  main: {", "  main: {api: responses, "), "providers.main: api: responses arrives in phase 5"},
+		{"chatgpt auth", r("  main: {base_url: \"https://api.example.com/v1\", key_env: K_MAIN}", "  main: {api: responses, auth: chatgpt, token_file: t.json}"),
+			"providers.main: auth: chatgpt arrives in phase 5"},
+		{"fallback", r("prompt_file: personas/eve.md}", "prompt_file: personas/eve.md, fallback: {provider: main, model: m}}"),
+			"agents.eve.native.fallback: fallback arrives in phase 5"},
+		{"seated target", strings.Replace(r(eveTargets, "    delegates_to: [ada]\n"), "    display: Ada\n", "    display: Ada\n    description: Ada.\n", 1),
+			"agents.ada: delegating to a seated agent arrives in phase 6"},
+		{"instructions on a seated agent", r("    display: Ada\n", "    display: Ada\n    instructions_file: rules/worker.md\n"),
+			"agents.ada: instructions_file and timeout on a seated agent"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(tt.yaml), env(agentsEnv))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// A cycle through several agents names each of them in order.
+func TestDelegationCycleNamesItsAgents(t *testing.T) {
+	c := &Config{Agents: map[string]*Agent{
+		"a": {DelegatesTo: []string{"b"}},
+		"b": {DelegatesTo: []string{"c", "x"}},
+		"c": {DelegatesTo: []string{"a"}},
+		"d": {DelegatesTo: []string{"a"}},
+	}}
+	if got := c.delegationCycle(); !slices.Equal(got, []string{"a", "b", "c", "a"}) {
+		t.Fatalf("cycle %v", got)
+	}
+	c.Agents["c"].DelegatesTo = nil
+	if got := c.delegationCycle(); got != nil {
+		t.Fatalf("cycle %v in an acyclic graph", got)
+	}
+}

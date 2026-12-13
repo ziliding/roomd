@@ -46,8 +46,12 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+		if len(cfg.LegacyKeys) > 0 {
+			fmt.Fprintln(os.Stderr, legacyWarning+": "+strings.Join(cfg.LegacyKeys, "; "))
+		}
 		// media_dirs are checked when roomd starts, on the host that has them.
-		fmt.Printf("config ok: %d room(s), %d bot(s), router=%v, memory=%v\n", len(cfg.Rooms), len(cfg.Bots), cfg.Router.Enabled, cfg.Memory.Enabled)
+		fmt.Printf("config ok: %d room(s), %d seated agent(s), %d headless agent(s), router=%v, memory=%v\n",
+			len(cfg.Rooms), len(cfg.SeatedNames()), len(cfg.HeadlessNames()), cfg.Router.Enabled, cfg.Memory.Enabled)
 		return
 	}
 
@@ -65,11 +69,17 @@ func main() {
 	}
 }
 
+// legacyWarning starts the startup warning for a config in the old shape.
+const legacyWarning = "the config uses the old shape (bots, workers, tasks), converted at startup and accepted for one release; rewrite it with providers, agents and delegation as README.md shows"
+
 func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	startAt := time.Now()
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return err
+	}
+	if len(cfg.LegacyKeys) > 0 {
+		log.Warn(legacyWarning, "old_keys", strings.Join(cfg.LegacyKeys, "; "))
 	}
 	files, err := media.NewFiles(cfg.MediaDirs, media.MaxFileBytes)
 	if err != nil {
@@ -95,13 +105,13 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	}
 	defer store.Close()
 
-	keys := cfg.BotKeys()
+	keys := cfg.SeatedNames()
 	mgr := newTasks(cfg, store, log)
 	runnerFor := map[string]agent.Backend{}
 	senders := map[string]*matrixio.Sender{}
 	for _, k := range keys {
-		b := cfg.Bots[k]
-		s, err := matrixio.NewSender(ctx, cfg.Homeserver, b.MXID, b.AccessToken, string(cfg.MsgType))
+		b := cfg.Agents[k]
+		s, err := matrixio.NewSender(ctx, cfg.Homeserver, b.Seat.MXID, b.Seat.AccessToken, string(cfg.MsgType))
 		if err != nil {
 			return fmt.Errorf("bot %s: %w", k, err)
 		}
@@ -110,7 +120,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 			if err := s.EnableEncryption(ctx, cfg.Encryption.StoreOf(k), []byte(cfg.Encryption.PickleKey), log.With("bot", k)); err != nil {
 				return fmt.Errorf("bot %s: %w", k, err)
 			}
-			if err := s.CrossSignDevice(ctx, b.RecoveryKey, log.With("bot", k)); err != nil {
+			if err := s.CrossSignDevice(ctx, b.Seat.RecoveryKey, log.With("bot", k)); err != nil {
 				return fmt.Errorf("bot %s: %w", k, err)
 			}
 		}
@@ -212,36 +222,40 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 const nativeSessionTTL = 30 * 24 * time.Hour
 
 // newTasks returns the manager of delegated tasks, with one Hermes client
-// per configured worker. It exists even with no workers, so tasks left
-// running by a removed worker still end (lost) with a notice.
+// per headless agent (config validation allows only Hermes ones until phase
+// 3). It exists even with no headless agents, so tasks left running by a
+// removed one still end (lost) with a notice.
 func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) *tasks.Manager {
 	workers := map[string]tasks.Worker{}
-	for _, name := range cfg.WorkerNames() {
-		wk := cfg.Workers[name]
-		workers[name] = tasks.Worker{Name: name, Description: wk.Description, Instructions: wk.Instructions,
-			Timeout: wk.Timeout, Runner: hermes.New(wk.BaseURL, wk.Key, wk.Model)}
+	for _, name := range cfg.HeadlessNames() {
+		a := cfg.Agents[name]
+		workers[name] = tasks.Worker{Name: name, Description: a.Description, Instructions: a.Instructions,
+			Timeout: a.Timeout, Runner: hermes.New(a.Hermes.BaseURL, a.Hermes.Key, a.Hermes.Model)}
 	}
-	return tasks.New(tasks.Options{Store: store, Workers: workers, PollEvery: cfg.Tasks.PollEvery,
-		InlineChars: cfg.Tasks.ResultInlineChars, MaxChars: cfg.Tasks.ResultMaxChars, Log: log})
+	d := cfg.Delegation
+	return tasks.New(tasks.Options{Store: store, Workers: workers, PollEvery: d.PollEvery,
+		InlineChars: d.ResultInlineChars, MaxChars: d.ResultMaxChars, Log: log})
 }
 
-// newRunner returns the backend that writes a bot's replies.
-func newRunner(cfg *config.Config, b *config.Bot, store *transcript.Store, mgr *tasks.Manager, log *slog.Logger) agent.Backend {
-	if b.Backend != config.BackendNative {
-		return hermes.New(b.Hermes.BaseURL, b.Hermes.Key, b.Hermes.Model)
+// newRunner returns the backend that writes a seated agent's replies.
+func newRunner(cfg *config.Config, a *config.Agent, store *transcript.Store, mgr *tasks.Manager, log *slog.Logger) agent.Backend {
+	if a.Backend != config.BackendNative {
+		return hermes.New(a.Hermes.BaseURL, a.Hermes.Key, a.Hermes.Model)
 	}
-	n := b.Native
-	c := native.NewClient(n.BaseURL, n.Key, n.Model)
+	n := a.Native
+	c := native.NewClient(n.P.BaseURL, n.P.Key, n.Model)
 	c.Temperature, c.MaxTokens = n.Temperature, n.MaxTokens
 	var workers []native.WorkerInfo
-	for _, name := range n.Workers {
-		workers = append(workers, native.WorkerInfo{Name: name, Description: cfg.Workers[name].Description})
+	if a.Has(config.ToolDelegate) {
+		for _, name := range a.DelegatesTo {
+			workers = append(workers, native.WorkerInfo{Name: name, Description: cfg.Agents[name].Description})
+		}
 	}
 	return native.New(native.Options{
-		Client: c, History: store, Persona: n.Persona, Vision: n.Vision,
-		MaxMessages: n.History.MaxMessages, DropTo: n.History.DropTo, Log: log.With("bot", b.Key),
-		Bot: b.Key, UserName: cfg.UserDisplay, Workers: workers, Tasks: mgr,
-		MaxToolRounds: n.MaxToolRounds, MaxOpenTasks: n.MaxOpenTasks,
+		Client: c, History: store, Persona: n.Prompt, Vision: n.Vision,
+		MaxMessages: n.History.MaxMessages, DropTo: n.History.DropTo, Log: log.With("bot", a.Name),
+		Bot: a.Name, UserName: cfg.UserDisplay, Workers: workers, Tasks: mgr,
+		MaxToolRounds: n.MaxToolRounds, MaxOpenTasks: a.MaxOpenTasks,
 	})
 }
 
@@ -253,8 +267,8 @@ func newRunner(cfg *config.Config, b *config.Bot, store *transcript.Store, mgr *
 func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]room.Poster, runners map[string]agent.Backend,
 	routerLog io.Writer, seed uint64, log *slog.Logger) ([]room.RoomSpec, []*memory.Retainer) {
 	blurbs := map[string]string{}
-	for k, b := range cfg.Bots {
-		blurbs[k] = b.Blurb
+	for _, k := range cfg.SeatedNames() {
+		blurbs[k] = cfg.Agents[k].Blurb
 	}
 	banks := map[string]*hindsight.Client{} // one client per bank id
 	var specs []room.RoomSpec
@@ -262,8 +276,8 @@ func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]
 	for i, rc := range cfg.Rooms {
 		var people []roster.Person
 		for _, k := range rc.Bots {
-			b := cfg.Bots[k]
-			people = append(people, roster.Person{Key: k, Display: b.Display, MXID: b.MXID})
+			b := cfg.Agents[k]
+			people = append(people, roster.Person{Key: k, Display: b.Display, MXID: b.Seat.MXID})
 		}
 		r := roster.New(cfg.User, cfg.UserDisplay, people)
 		var bots []*room.Bot

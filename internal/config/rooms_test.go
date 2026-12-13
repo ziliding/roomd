@@ -110,10 +110,10 @@ router: {enabled: true, base_url: "http://r/v1", model: m, key_env: T_ADA}
 
 func TestRoomValidation(t *testing.T) {
 	tests := []struct{ name, rooms, wantErr string }{
-		{"unknown bot", `[{id: "!a:z", bots: [ada, dex]}]`, `"dex" is not a bot key`},
+		{"unknown bot", `[{id: "!a:z", bots: [ada, dex]}]`, `bots: "dex" is not an agent`},
 		{"bot twice", `[{id: "!a:z", bots: [ada, ada]}]`, `"ada" listed twice`},
 		{"notifier not in cast", `[{id: "!a:z", bots: [cleo], notifier: ada}]`, `notifier "ada" is not in the room's bots`},
-		{"notifier unknown", `[{id: "!a:z", notifier: dex}]`, `notifier "dex" is not a bot key`},
+		{"notifier unknown", `[{id: "!a:z", notifier: dex}]`, `notifier: "dex" is not an agent`},
 		{"old listener key", `[{id: "!a:z", listener: ada}]`, "listener is now called notifier"},
 		{"duplicate id", `["!a:z", {id: "!a:z", name: again}]`, `"!a:z" listed twice`},
 		{"alias", `[{id: "#lounge:z"}]`, "is not a room id"},

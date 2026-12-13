@@ -1,6 +1,7 @@
 # Agents: one kind of bot, with or without a room seat
 
-Status: phase 1 is done (`internal/agent`, the depguard rules). It builds on
+Status: phases 1 (`internal/agent`, the depguard rules) and 2 (one config
+shape) are done. It builds on
 `docs/design/native-backend.md` (phases 1 to 4 done) and replaces its
 `workers` block and its v1 non-goal "Replacing Hermes for the workers".
 
@@ -107,9 +108,9 @@ agents:
       vision: false
       history: {max_messages: 60, drop_to: 30}
       max_tool_rounds: 4
-      tools: [delegate, get_delegate_result, cancel_delegate]
-      delegates_to: [general, homelab]
-      max_open_tasks: 3
+    tools: [delegate, get_delegate_result, cancel_delegate]
+    delegates_to: [general, homelab]
+    max_open_tasks: 3
 
   general:                      # no seat: headless
     description: "General helper: look things up, read and change files, run commands."
@@ -119,12 +120,12 @@ agents:
       model: "<model id>"
       fallback: {provider: main, model: "<model id>"}
       prompt_file: rules/worker-prompt.md
-      instructions_file: rules/worker.md
       max_tool_rounds: 40
-      tools: [read, write, edit, bash]
-      exec: [docker, exec, -i, roomd-sandbox]   # every workspace tool runs through this
-      workdir: /work
-      timeout: 30m
+    instructions_file: rules/worker.md
+    tools: [read, write, edit, bash]
+    exec: [docker, exec, -i, roomd-sandbox]   # every workspace tool runs through this
+    workdir: /work
+    timeout: 30m
 
   homelab:
     description: "Checks and fixes services on the homelab."
@@ -143,6 +144,12 @@ delegation:                     # replaces the tasks block
 ```
 
 Rooms keep `bots:` as the cast; every name in it is a seated agent.
+
+The `native` block holds what the model call needs (provider, model,
+fallback, prompt file, sampling, history, `max_tool_rounds`). Everything
+that does not depend on the backend sits on the agent: `tools`,
+`delegates_to`, `max_open_tasks`, `instructions_file`, `timeout`, `exec`
+and `workdir`. A `backend` left out is `hermes`, as for today's bots.
 
 ### Validation
 
@@ -387,7 +394,34 @@ so their messages read "no reply" and "steer refused" without the
 the conversion from the old shape; README.md and
 `deploy/roomd.example.yaml` rewritten. Tests: the old and the new example
 configs load to the same agents; each validation rule above has a failing
-config. No behaviour change.
+config. No behaviour change. Done, with these decisions beyond the text
+above:
+
+- Key placement: tools, delegation and task settings sit on the agent, not
+  in `native` (see "Configuration").
+- Every validation rule is checked now, `delegates_to` cycles included.
+  A config that uses a feature of a later phase is refused at startup with
+  an error naming the phase: a native agent without a seat, a workspace
+  tool or `exec`/`workdir` (3), `ask` (4), `api: responses`, `auth`,
+  `fallback` (5), a seated agent named in `delegates_to` or given
+  `instructions_file`/`timeout` (6).
+- A seated agent with `delegate` lists `get_delegate_result` and
+  `cancel_delegate` too: the native runner offers the three together.
+- A headless agent needs `instructions_file`; `description` is required
+  only for an agent some `delegates_to` names, as the rule says (today's
+  workers always needed one).
+- `max_depth` must be at least 2. With seated agents delegating only to
+  headless Hermes agents, every chain is 2 deep, so it has no effect until
+  phase 4.
+- Agent names follow `[a-z][a-z0-9_]{0,31}`; bot keys could start with a
+  digit before.
+- The conversion names each native bot's provider after the bot. A worker
+  and a bot with the same name fail, since both become one agent. The old
+  shape's errors name the converted keys (`agents.<name>.seat.mxid`, not
+  `bots.<name>.mxid`).
+- The internal names stay until their phases: `tasks.Worker`,
+  `native.WorkerInfo`, the `delegate` tool's `worker` and `follow_up_of`
+  properties.
 
 **3. Headless native agents.** `internal/tools` with `read`, `write`,
 `edit`, `bash` over `exec`; the headless prompt; `backend: native`

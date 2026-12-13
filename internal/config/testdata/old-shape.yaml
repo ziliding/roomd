@@ -1,0 +1,174 @@
+# The old config shape (bots, workers, tasks), as deploy/roomd.example.yaml
+# showed it before the agents shape. TestOldAndNewExampleLoadTheSame checks
+# that it loads to the same agents as deploy/roomd.example.yaml.
+# Secrets never go in this file: each *_env names an environment variable.
+
+homeserver: http://127.0.0.1:6167        # Tuwunel client API (tailnet / loopback)
+user: "@alex:example.com"               # the human; the only one whose messages trigger turns
+user_display: Alex                       # how the user is labelled in bot context: [Alex]
+# group_words: [everyone, everybody, all of you, you all, "y'all", you guys]   # address every bot at once; [] = off
+max_delta_lines: 40     # most transcript lines sent to a bot in one call (caps a bot's first call)
+msgtype: m.text         # or m.notice (clients render notices as bot output, no notifications)
+state_db: ./roomd.db    # SQLite: transcript, cursors, session generations (relative to this file)
+hermes_timeout: 5m      # most a bot's run may take (agent runs with tools can take minutes); then it is stopped
+media_dirs:             # images a bot names by path (MEDIA:/path or a bare /path.png) are read and posted
+  - /home/alex/ComfyUI/output    # only from these dirs (absolute; symlinks resolved; ≤ 10 MB). Empty: never read files
+
+# End-to-end encryption (optional). On: every bot holds an encryption device
+# and works in encrypted rooms as in plain ones. Off (or absent): a joined
+# encrypted room stops startup. Each bot's token must belong to a device only
+# roomd uses; deploy/new-token.sh makes one.
+encryption:
+  enabled: false
+  pickle_key_env: ROOMD_PICKLE_KEY   # secret that encrypts the stored keys; a changed key makes the store unreadable
+  store_dir: crypto                  # one SQLite file per bot, <bot>.db (relative to this file; default crypto)
+
+rooms:                                   # room IDs from Room settings → Advanced (not #aliases)
+  - "!abc:example.com"                  # a plain id: every room setting at its default. Room v12+ IDs have no :server part
+  # A room can also be a mapping with its settings (every key except id is
+  # optional). Every bot syncs its own rooms and joins one as soon as you
+  # (user) invite it.
+  - id: "!def:example.com"
+    name: lounge                       # label for logs
+    bots: [ada, eve]                   # the cast: who takes part here (default: all bots)
+    notifier: eve                      # who posts roomd's notices here (busy, failure, !explain, ⏩); must be in bots (default: first cast bot)
+    max_bot_turns: 3                   # bot-to-bot replies after the bots owed the user have answered, then wait for the user (default 2)
+    background_after: 0s               # a run still going after this continues in the background and the room moves on; 0 = always wait (default 20s)
+    rules_file: rules/lounge.md        # group rules / system prompt; {{name}} {{user}} {{others}} are filled per bot (default: rules/rules.md)
+    check_in: { enabled: true, after: 90m }   # any check_in key (below); the rest come from the top level
+    memory:                            # needs memory.enabled: true (below)
+      bank_id: roomd-lounge            # this room's own bank: nothing from other rooms comes up here
+      recall: { enabled: true }
+      retain: { enabled: true, idle_minutes: 30, min_messages: 4 }
+  - id: "!dm:example.com"
+    name: eve-dm                       # a one-to-one chat: one bot in the cast
+    bots: [eve]
+    rules_file: rules/dm.md            # the shipped one-to-one rules: no other characters, every message gets an answer
+    router: false                      # the turn rules decide here, so she answers every message; with router.enabled on, false is the only useful value (default: router.enabled)
+
+bots:
+  ada:
+    display: Ada
+    mxid: "@ada:example.com"
+    access_token_env: ROOMD_ADA_TOKEN          # roomd's OWN device token for @ada, not the gateway's
+    # recovery_key_env: ROOMD_ADA_RECOVERY_KEY # with encryption on: the account's recovery key; roomd cross-signs its device once with it
+    hermes:
+      base_url: http://127.0.0.1:8642/p/ada   # profile selected by URL (or one port per profile)
+      key_env: ROOMD_ADA_API_KEY                    # that profile's API_SERVER_KEY
+      # model: ""     # optional; omitted from the request when empty. NOT a profile selector.
+    blurb: "One-line character description"
+  # A bot with backend: native has no Hermes profile: roomd calls its model
+  # directly, with the persona file, then the room's rules, as the system
+  # message, and keeps its session history in state_db. With workers it can
+  # hand work that needs tools to them (workers: below).
+  eve:
+    display: Eve
+    mxid: "@eve:example.com"
+    access_token_env: ROOMD_EVE_TOKEN
+    backend: native                            # hermes (default) | native
+    native:
+      base_url: https://api.example.com/v1     # OpenAI-compatible, including /v1
+      model: "<model id>"
+      key_env: ROOMD_EVE_MODEL_KEY
+      persona_file: personas/eve.md            # relative to this file; git-ignored, deploy copies it
+      # temperature: 0.8                       # omitted from the request when unset
+      # max_tokens: 1024                       # omitted when unset; a reply cut here is posted as partial
+      # vision: false                          # true: images go to the model; false: they become notes
+      # history:                               # at max_messages, drop the oldest down to drop_to
+      #   max_messages: 60
+      #   drop_to: 30
+      workers: [general]                       # from workers: below; leave out for a bot without tools
+      # max_tool_rounds: 4                     # model calls per turn, tool rounds included
+      # max_open_tasks: 3                      # running tasks per bot, all workers together
+    blurb: "One-line character description"
+
+# Workers do the work native bots delegate: each is a Hermes profile with
+# tools and skills and no persona. A bot lists the ones it may use under
+# native.workers. The worker gets the task text and who asked, never the chat.
+workers:
+  general:
+    type: hermes                               # the only type
+    description: "General helper: look things up, read files, run commands, check services."
+    base_url: http://127.0.0.1:8642/p/worker   # the profile, selected by URL
+    key_env: ROOMD_WORKER_API_KEY
+    instructions_file: rules/worker.md         # relative to this file; sent as the run's instructions
+    # model: ""                                # optional, as for a Hermes bot
+    # timeout: 30m                             # then the run is stopped and the task fails
+
+tasks:                                         # applies to every worker
+  poll_every: 5s
+  result_inline_chars: 4000                    # report text a notice carries; longer reports are cut
+  result_max_chars: 8000                       # the most get_delegate_result returns
+
+# LLM turn router (optional). With enabled: false, or with this
+# block left out, roomd uses the deterministic turn rules only.
+# When enabled, a separate cheap model answers with a response plan:
+# {"addressed_to": [...] | "all" | "user" | "none", "user_question_pending": bool, "plan": [...]}.
+# Code keeps the rules: named bots and group_words always get their replies,
+# max_bot_turns caps bot-to-bot replies, and if a router call fails or times
+# out the turn rules decide that turn.
+router:
+  enabled: false
+  base_url: https://api.venice.ai/api/v1   # OpenAI-style base INCLUDING /v1 (unlike hermes.base_url); roomd appends /chat/completions
+  model: "<router model id>"               # e.g. your DeepSeek Flash id; list ids with GET <base_url>/models
+  key_env: ROOMD_ROUTER_API_KEY            # env var holding the API key
+  timeout: 15s                             # per router call; on timeout the turn rules decide
+  window: 12                               # recent messages the router sees
+  json_mode: true                          # sends response_format json_object; set false if the endpoint rejects it
+  # log_file: ./router-calls.jsonl         # one JSON line per router call (input, output, latency, tokens), for evals
+
+# Shared memory of past group chats (optional). A Hindsight bank that
+# ONLY roomd reads and writes; the bots never write to it, and it is separate
+# from each profile's own memory. With enabled: false, or this block left out,
+# roomd behaves exactly as without it.
+#   recall: before each called bot turn, a short query built from the recent
+#     messages; what comes back is added to that turn's user message as a
+#     <memory source="past group chats"> block (never to the system prompt).
+#     Any error or timeout: logged, and the turn goes ahead without memory.
+#   retain: once a conversation has been quiet for idle_minutes (or !reset
+#     ended it), ONE document for it goes into the bank. mode summary uses
+#     retain.summary's model; each field left out takes the router's
+#     base_url/model/key_env (router.enabled may stay false).
+memory:
+  enabled: false
+  api_url: http://localhost:8888     # Hindsight server, without /v1
+  bank_id: roomd-group               # created on the first write; never use a profile's bank (e.g. hermes-cleo)
+  # api_key_env: ROOMD_HINDSIGHT_KEY # only if your Hindsight requires a key
+  recall:
+    enabled: true
+    max_tokens: 400                  # Hindsight max_tokens for the recalled memories
+    budget: mid                      # low | mid | high
+    timeout: 3s                      # per recall; on timeout the turn goes ahead without memory
+    min_score: 0.25                  # drop memories less relevant than this (0..1)
+  retain:
+    enabled: true
+    mode: summary                    # summary (filtered notes by the router's model) | transcript (raw attributed messages)
+    idle_minutes: 30                 # quiet time before a conversation is written
+    min_messages: 4                  # shorter conversations are not written
+    timeout: 2m                      # per summarizer call and per Hindsight retain call
+    # summary:                       # the summary-mode model; each field left out takes the router's
+    #   base_url: https://api.venice.ai/api/v1
+    #   model: z-ai-glm-5-3          # infrequent task: a stronger model than the per-turn router is affordable
+    #   key_env: ROOMD_SUMMARY_KEY
+
+# Check-ins (optional): once a room has been quiet (nobody has written) for
+# `after`, one bot is asked to start something: a thought, news, a question.
+# The others may react, under max_bot_turns. A user message stops it like any
+# chain. A room can override any of these keys in its own check_in.
+check_in:
+  enabled: false
+  after: 3h                          # quiet time before a check-in (at least 10m)
+  jitter: 30m                        # each check-in moves up to this much earlier or later; 0 = exactly `after`
+  quiet_hours: "23:00-07:00"         # no check-in starts in this daily span; one due inside it waits for its end. "" = none
+  timezone: America/New_York         # IANA zone for quiet_hours (default: the host's local time; UTC in Docker)
+  max_unanswered: 2                  # stop after this many check-ins in a row with no user message; 0 = no limit
+
+# Tracing (optional): OpenTelemetry spans over OTLP/HTTP, with OpenInference
+# attribute names, so Phoenix shows every turn's prompt, reply, model calls,
+# tool calls, token counts and delegated tasks. The spans carry the
+# conversations' text. roomd posts to <endpoint>/v1/traces.
+tracing:
+  enabled: false
+  endpoint: http://127.0.0.1:6006      # the collector's base URL (Phoenix's HTTP port)
+  project: roomd                       # Phoenix project the spans land in (default roomd)
+  # api_key_env: ROOMD_PHOENIX_KEY     # optional: sent as "Authorization: Bearer <key>"

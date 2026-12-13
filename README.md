@@ -224,13 +224,13 @@ After a failed call the cursor stays put, so the same delta is offered again.
 ### Native bots
 
 A bot with `backend: native` has no Hermes profile. roomd calls its model
-on an OpenAI-compatible endpoint and keeps its session history itself, in
-`state_db`. The orchestrator drives it like any other bot: same turns,
+through a provider (an OpenAI-compatible endpoint, under `providers:`) and
+keeps its session history itself, in `state_db`. The orchestrator drives it like any other bot: same turns,
 delta, memory block and commands.
 
-- **System message:** the persona file, a blank line, then the room's rules
-  for that bot, then (for a bot with workers) a fixed block explaining its
-  tools. It is the same on every call, so the endpoint's prompt cache stays
+- **System message:** the prompt file (`native.prompt_file`, the persona),
+  a blank line, then the room's rules for that bot, then (for a bot with the
+  delegation tools) a fixed block explaining them. It is the same on every call, so the endpoint's prompt cache stays
   warm.
 - **History:** each completed turn stores the bot's input, its tool calls
   and their results, and its reply. A failed or stopped turn stores
@@ -243,11 +243,12 @@ delta, memory block and commands.
 - **No steering:** a turn takes seconds, so a message sent during it
   reaches the bot on its next turn.
 
-#### Delegating work to workers
+#### Delegating work to headless agents
 
-A native bot never runs tools itself. A bot with `native.workers` gets
-three tools that hand work to a **worker**, a Hermes profile with tools and
-skills and no persona, defined under the top-level `workers:` block:
+A native bot never runs tools itself. A bot with `tools: [delegate,
+get_delegate_result, cancel_delegate]` hands work to the agents named in
+its `delegates_to`. Each of those is a **worker**: an agent without a seat,
+today a Hermes profile with tools and skills and no persona:
 
 - `delegate` starts a task and returns its id at once; the bot answers and
   the room goes on while the worker runs. The worker gets the task text and
@@ -257,7 +258,7 @@ skills and no persona, defined under the top-level `workers:` block:
 - `get_delegate_result` reads a task's status and full report;
   `cancel_delegate` stops a running task.
 - When a task ends, its notice (`<task-notice>`, with the request, the task
-  and the worker's report, cut to `tasks.result_inline_chars`) goes into
+  and the worker's report, cut to `delegation.result_inline_chars`) goes into
   the bot's next turn, under its own heading after the chat messages. If no
   turn of that bot carried it by the time the room is free, the bot gets a
   turn of its own to report, posted as a reply to the message that asked.
@@ -425,7 +426,7 @@ that Element encrypts by default. The design is in
 - **Sending:** text, notices and images to an encrypted room are encrypted
   for every device of every member. Reactions and typing notifications go
   unencrypted, as Matrix sends them.
-- **Cross-signing:** with `bots.<key>.recovery_key_env` set, roomd signs the
+- **Cross-signing:** with `agents.<name>.seat.recovery_key_env` set, roomd signs the
   bot's device with the account's self-signing key, read from secret storage
   with that recovery key, so Element trusts the device like the account's
   others. The log says `device cross-signed`, and at later starts `device is
@@ -448,7 +449,7 @@ deploy/roomd.env            your secrets (git-ignored)
 deploy/rules/               group rules; {{name}} {{user}} {{others}} are filled in per bot
                             (rules.md, the default, and worker.md, the worker rules, are committed;
                             per-room rules files are git-ignored)
-deploy/personas/            persona files of native bots (git-ignored)
+deploy/personas/            prompt files (personas) of native bots (git-ignored)
 deploy/deploy.sh            builds and installs roomd on the homelab (mise run deploy)
 deploy/roomd.service        systemd user unit
 ```
@@ -470,30 +471,52 @@ deploy/roomd.service        systemd user unit
     (for example an image generator's output folder);
   - `encryption`: `enabled`, `pickle_key_env`, `store_dir` (default
     `crypto`); see [Encrypted rooms](#encrypted-rooms-optional).
-- **`bots.<key>`:**
-  - `display`, `mxid`;
-  - `access_token_env`: roomd's own device token, not the gateway's;
-  - `recovery_key_env` (optional, with encryption on): the account's
-    recovery key, to cross-sign roomd's device;
-  - `hermes.base_url`: e.g. `http://127.0.0.1:8642/p/ada`; the URL, not
-    `model`, selects the profile;
-  - `hermes.key_env`: that profile's `API_SERVER_KEY`;
+- **`providers.<name>`:** a model endpoint that native agents name in
+  `native.provider`: `api` (`chat`, the default: `POST
+  {base_url}/chat/completions`), `base_url` (including `/v1`), `key_env`.
+  `api: responses`, `auth: chatgpt` and `token_file` are validated but
+  refused until phase 5 of [docs/design/agents.md](docs/design/agents.md).
+- **`agents.<name>`:** every bot and worker. Names match `[a-z][a-z0-9_]*`,
+  because models write them in tool calls.
+  - `seat` makes the agent a bot in rooms: `seat.mxid`,
+    `seat.access_token_env` (roomd's own device token, not the gateway's),
+    `seat.recovery_key_env` (optional, with encryption on: the account's
+    recovery key, to cross-sign roomd's device). Every name in a room's
+    `bots` needs a seat. An agent without a seat is headless: it only runs
+    tasks delegated to it.
+  - `display` (required with a seat), `blurb` (what the router and the
+    other bots read about this one), `description` (one line a delegating
+    bot's model reads to choose this agent; required for an agent named in
+    any `delegates_to`).
   - `backend`: `hermes` (default) or `native` (see
-    [Native bots](#native-bots));
-  - `native.*` for a native bot: `base_url` (including `/v1`), `model`,
-    `key_env`, `persona_file`, `temperature`, `max_tokens`, `vision`,
-    `history.max_messages`, `history.drop_to`, `workers` (names from
-    `workers:`; empty: no tools), `max_tool_rounds` (model calls per turn,
-    default 4), `max_open_tasks` (running tasks per bot, default 3);
-  - `blurb`.
-- **`workers.<name>`:** `type` (`hermes`, the default and only type),
-  `description` (one line the bot's model reads to choose a worker),
-  `base_url` (the Hermes profile), `key_env`, `model` (optional),
-  `instructions_file`, `timeout` (default 30m; then the run is stopped and
-  the task fails). Names match `[a-z][a-z0-9_]*`.
-- **`tasks`:** `poll_every` (default 5s), `result_inline_chars` (the most
-  report text a notice carries, default 4000), `result_max_chars` (the most
-  `get_delegate_result` returns, default 8000).
+    [Native bots](#native-bots)).
+  - `hermes.*` for backend `hermes`: `base_url` (e.g.
+    `http://127.0.0.1:8642/p/ada`; the URL, not `model`, selects the
+    profile), `key_env` (that profile's `API_SERVER_KEY`), `model`
+    (optional).
+  - `native.*` for backend `native`: `provider`, `model`, `prompt_file`
+    (the persona), `temperature`, `max_tokens`, `vision`,
+    `history.max_messages`, `history.drop_to`, `max_tool_rounds` (model
+    calls per turn, default 4). `fallback` is refused until phase 5.
+  - `tools`: the roomd tools a native agent gets. Today that is `delegate`,
+    `get_delegate_result` and `cancel_delegate`, listed together, on a
+    seated agent; leave `tools` out for a bot that only chats. `ask` (phase
+    4) and the workspace tools `read`, `write`, `edit`, `bash` with `exec`
+    and `workdir` (phase 3) are refused until their phase. A hermes agent
+    has no `tools`: Hermes runs its own.
+  - `delegates_to`: the agents `delegate` may name, required exactly when
+    the agent has `delegate`. Today each one is a headless Hermes agent.
+    The `delegates_to` edges may not form a cycle.
+  - `max_open_tasks`: running tasks per bot, all targets together (default
+    3 with `delegate`).
+  - `instructions_file` and `timeout` for a headless agent: the file sent
+    as each task's instructions (required), and the most a task's run may
+    take (default 30m; then it is stopped and the task fails).
+- **`delegation`:** `poll_every` (default 5s), `result_inline_chars` (the
+  most report text a notice carries, default 4000), `result_max_chars` (the
+  most `get_delegate_result` returns, default 8000), `max_depth` (the most
+  agents in one chain of delegate and ask calls, the first included;
+  default 3, at least 2).
 - **`router`:** `enabled`, `base_url` (including `/v1`), `model`, `key_env`,
   `timeout`, `window`, `json_mode`, `log_file`.
 - **`tracing`:** `enabled`, `endpoint` (the collector's base URL; roomd
@@ -529,7 +552,7 @@ rooms:
   - "!abc:example.com"
   - id: "!def:example.com"
     name: lounge                   # label for logs
-    bots: [ada, cleo]              # the cast (default: all bots)
+    bots: [ada, cleo]              # the cast: seated agents (default: every seated agent)
     notifier: cleo                 # posts roomd's notices; in the cast (default: first cast bot)
     max_bot_turns: 3               # bot-to-bot replies after the owed ones (default 2)
     background_after: 0s           # when a run moves to the background; 0 = always wait (default 20s)
@@ -572,7 +595,13 @@ rooms:
 
 roomd refuses to start on:
 
-- unknown keys, missing env vars, rules files or persona files;
+- unknown keys, missing env vars, rules files, prompt files or
+  instructions files;
+- an agent config that breaks a rule under `agents.<name>` above, a
+  `delegates_to` cycle (the error names its agents), or a feature of a later
+  phase of docs/design/agents.md (the error names the phase);
+- a config that mixes the old shape (below) with `providers`, `agents` or
+  `delegation`;
 - duplicate display names or room ids, or a room alias instead of a room id;
 - a notifier outside its room's cast;
 - a room with `router: true` while `router.enabled` is off;
@@ -586,14 +615,36 @@ roomd refuses to start on:
   does not hold, or an unreadable store (a changed `pickle_key_env` secret);
 - with `recovery_key_env` set and the device unsigned: a recovery key that
   does not open the account's secret storage, cross-signing keys there that
-  differ from the published ones, or an account without cross-signing keys.
+  differ from the published ones, or an account without cross-signing keys;
+- a `media_dirs` entry that doesn't exist on the host it runs on.
 
 A bot that hasn't joined one of its rooms is logged as a warning: its sync
 loop joins the room as soon as `user` invites it.
-- a `media_dirs` entry that doesn't exist on the host it runs on.
 
 `roomd -check -config <file>` runs the same config validation and exits.
 It doesn't contact Matrix or look for `media_dirs`, so it runs anywhere.
+
+### The old config shape
+
+Configs written before the agents shape have `bots:` (seated agents, with
+`mxid`, `access_token_env` and `recovery_key_env` beside `display`, and
+`native.base_url`, `native.key_env`, `native.persona_file`,
+`native.workers` and `native.max_open_tasks`), `workers:` (headless Hermes
+agents, with `base_url`, `key_env` and `model` at the top of each) and
+`tasks:` (now `delegation`). roomd still loads such a config for one
+release: it converts it at startup and logs one warning naming the old keys
+it found (`roomd -check` prints it too). To migrate:
+
+- move each `bots.<name>` to `agents.<name>` and its `mxid`,
+  `access_token_env` and `recovery_key_env` into `seat:`;
+- give each native bot's `base_url` and `key_env` a `providers` entry and
+  name it in `native.provider`; rename `persona_file` to `prompt_file`;
+- turn `native.workers: [general]` into `tools: [delegate,
+  get_delegate_result, cancel_delegate]` and `delegates_to: [general]` on
+  the agent, and move `native.max_open_tasks` up to the agent;
+- move each `workers.<name>` to `agents.<name>` with `backend: hermes`, its
+  `base_url`, `key_env` and `model` under `hermes:`, and drop `type`;
+- rename `tasks` to `delegation`.
 
 ## Homelab setup
 

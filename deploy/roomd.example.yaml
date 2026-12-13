@@ -24,11 +24,11 @@ encryption:
 rooms:                                   # room IDs from Room settings → Advanced (not #aliases)
   - "!abc:example.com"                  # a plain id: every room setting at its default. Room v12+ IDs have no :server part
   # A room can also be a mapping with its settings (every key except id is
-  # optional). Every bot syncs its own rooms and joins one as soon as you
+  # optional). Every seated agent syncs its own rooms and joins one as soon as you
   # (user) invite it.
   - id: "!def:example.com"
     name: lounge                       # label for logs
-    bots: [ada, eve]                   # the cast: who takes part here (default: all bots)
+    bots: [ada, eve]                   # the cast: seated agents that take part here (default: every seated agent)
     notifier: eve                      # who posts roomd's notices here (busy, failure, !explain, ⏩); must be in bots (default: first cast bot)
     max_bot_turns: 3                   # bot-to-bot replies after the bots owed the user have answered, then wait for the user (default 2)
     background_after: 0s               # a run still going after this continues in the background and the room moves on; 0 = always wait (default 20s)
@@ -44,59 +44,80 @@ rooms:                                   # room IDs from Room settings → Advan
     rules_file: rules/dm.md            # the shipped one-to-one rules: no other characters, every message gets an answer
     router: false                      # the turn rules decide here, so she answers every message; with router.enabled on, false is the only useful value (default: router.enabled)
 
-bots:
+# Providers are the model endpoints native agents call, by name. Several
+# agents can share one.
+providers:
+  main:
+    api: chat                                  # chat: POST {base_url}/chat/completions (default). responses: phase 5
+    base_url: https://api.example.com/v1       # OpenAI-compatible, including /v1
+    key_env: ROOMD_MODEL_KEY
+    # auth: chatgpt                            # phase 5: ChatGPT sign-in, with api: responses; roomd refuses it until then
+    # token_file: data/chatgpt-auth.json       # phase 5: with auth: chatgpt, instead of key_env
+
+# Agents are every model-driven participant. An agent with a seat holds a
+# Matrix account and talks in the rooms whose bots list names it. An agent
+# without a seat is headless: it only runs tasks other agents delegate to
+# it, and sees the task text and who asked, never the chat. Names match
+# [a-z][a-z0-9_]* (models write them in tool calls).
+agents:
   ada:
-    display: Ada
-    mxid: "@ada:example.com"
-    access_token_env: ROOMD_ADA_TOKEN          # roomd's OWN device token for @ada, not the gateway's
-    # recovery_key_env: ROOMD_ADA_RECOVERY_KEY # with encryption on: the account's recovery key; roomd cross-signs its device once with it
+    display: Ada                               # required with a seat; how the others and the user see her
+    blurb: "One-line character description"    # what the router and the other seated agents read about her
+    seat:
+      mxid: "@ada:example.com"
+      access_token_env: ROOMD_ADA_TOKEN          # roomd's OWN device token for @ada, not the gateway's
+      # recovery_key_env: ROOMD_ADA_RECOVERY_KEY # with encryption on: the account's recovery key; roomd cross-signs its device once with it
+    backend: hermes                            # hermes (default) | native
     hermes:
       base_url: http://127.0.0.1:8642/p/ada   # profile selected by URL (or one port per profile)
-      key_env: ROOMD_ADA_API_KEY                    # that profile's API_SERVER_KEY
+      key_env: ROOMD_ADA_API_KEY               # that profile's API_SERVER_KEY
       # model: ""     # optional; omitted from the request when empty. NOT a profile selector.
-    blurb: "One-line character description"
-  # A bot with backend: native has no Hermes profile: roomd calls its model
-  # directly, with the persona file, then the room's rules, as the system
-  # message, and keeps its session history in state_db. With workers it can
-  # hand work that needs tools to them (workers: below).
+  # A native agent has no Hermes profile: roomd calls its model through a
+  # provider, with the prompt file, then the room's rules, as the system
+  # message, and keeps its session history in state_db. With the delegation
+  # tools it hands work that needs tools to the agents in delegates_to.
   eve:
     display: Eve
-    mxid: "@eve:example.com"
-    access_token_env: ROOMD_EVE_TOKEN
-    backend: native                            # hermes (default) | native
+    blurb: "One-line character description"
+    seat:
+      mxid: "@eve:example.com"
+      access_token_env: ROOMD_EVE_TOKEN
+    backend: native
     native:
-      base_url: https://api.example.com/v1     # OpenAI-compatible, including /v1
+      provider: main                           # a key of providers
       model: "<model id>"
-      key_env: ROOMD_EVE_MODEL_KEY
-      persona_file: personas/eve.md            # relative to this file; git-ignored, deploy copies it
+      prompt_file: personas/eve.md             # her persona; relative to this file; git-ignored, deploy copies it
       # temperature: 0.8                       # omitted from the request when unset
       # max_tokens: 1024                       # omitted when unset; a reply cut here is posted as partial
       # vision: false                          # true: images go to the model; false: they become notes
       # history:                               # at max_messages, drop the oldest down to drop_to
       #   max_messages: 60
       #   drop_to: 30
-      workers: [general]                       # from workers: below; leave out for a bot without tools
       # max_tool_rounds: 4                     # model calls per turn, tool rounds included
-      # max_open_tasks: 3                      # running tasks per bot, all workers together
-    blurb: "One-line character description"
-
-# Workers do the work native bots delegate: each is a Hermes profile with
-# tools and skills and no persona. A bot lists the ones it may use under
-# native.workers. The worker gets the task text and who asked, never the chat.
-workers:
+      # fallback: {provider: main, model: "<model id>"}   # phase 5: used once when a call is rate-limited; roomd refuses it until then
+    tools: [delegate, get_delegate_result, cancel_delegate]   # the three go together; leave out for an agent that only chats
+    delegates_to: [general]                    # headless agents she may hand work to; required with delegate
+    # max_open_tasks: 3                        # her running tasks, all targets together (default 3 with delegate)
+  # A headless Hermes agent: a profile with tools and skills and no persona.
   general:
-    type: hermes                               # the only type
-    description: "General helper: look things up, read files, run commands, check services."
-    base_url: http://127.0.0.1:8642/p/worker   # the profile, selected by URL
-    key_env: ROOMD_WORKER_API_KEY
-    instructions_file: rules/worker.md         # relative to this file; sent as the run's instructions
-    # model: ""                                # optional, as for a Hermes bot
-    # timeout: 30m                             # then the run is stopped and the task fails
+    description: "General helper: look things up, read files, run commands, check services."   # required when named in a delegates_to; the delegating model reads it
+    backend: hermes
+    hermes:
+      base_url: http://127.0.0.1:8642/p/worker # the profile, selected by URL
+      key_env: ROOMD_WORKER_API_KEY
+      # model: ""
+    instructions_file: rules/worker.md         # required without a seat; relative to this file; sent as each task's instructions
+    # timeout: 30m                             # then the run is stopped and the task fails (default 30m)
+  # Later phases of docs/design/agents.md add native agents without a seat
+  # (phase 3: backend native, tools read/write/edit/bash, exec, workdir),
+  # the ask tool (phase 4) and delegating to a seated agent (phase 6).
+  # roomd refuses each of them at startup until its phase is done.
 
-tasks:                                         # applies to every worker
+delegation:                                    # applies to every delegated task
   poll_every: 5s
   result_inline_chars: 4000                    # report text a notice carries; longer reports are cut
   result_max_chars: 8000                       # the most get_delegate_result returns
+  # max_depth: 3                               # agents in one chain of delegate/ask calls, the first included (at least 2)
 
 # LLM turn router (optional). With enabled: false, or with this
 # block left out, roomd uses the deterministic turn rules only.

@@ -84,7 +84,7 @@ router: {enabled: true, base_url: "http://r/v1", model: m, key_env: T}
 	}
 	defer store.Close()
 	posters, runners := map[string]room.Poster{}, map[string]agent.Backend{}
-	for _, k := range cfg.BotKeys() {
+	for _, k := range cfg.SeatedNames() {
 		posters[k], runners[k] = nopPoster{}, hermes.New("http://h/p/"+k, "k", "")
 	}
 	specs, _ := buildRooms(cfg, store, posters, runners, nil, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -130,7 +130,7 @@ func TestBuildRoomsPerRoomCastAndBank(t *testing.T) {
 	}
 	defer store.Close()
 	posters, runners := map[string]room.Poster{}, map[string]agent.Backend{}
-	for _, k := range cfg.BotKeys() {
+	for _, k := range cfg.SeatedNames() {
 		posters[k], runners[k] = nopPoster{}, hermes.New("http://h/p/"+k, "k", "")
 	}
 	specs, retainers := buildRooms(cfg, store, posters, runners, nil, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))

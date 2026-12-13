@@ -1,6 +1,14 @@
 // Package config loads roomd's YAML config into typed structs and validates
 // it at startup. Secrets are never in the file: it names environment
 // variables, and Load resolves them so a missing secret fails fast.
+//
+// Every model-driven participant is an agent (agents.go): one with a seat
+// is a bot in rooms, one without is headless and runs delegated tasks.
+// Validation enforces the rules of docs/design/agents.md, and refuses a
+// feature that design adds in a later phase with an error naming the
+// phase. The old shape (bots, workers, tasks) is converted to agents
+// (legacy.go) and listed in Config.LegacyKeys; a config mixing both shapes
+// is refused.
 package config
 
 import (
@@ -28,115 +36,6 @@ const (
 	MsgText   MsgType = "m.text"
 	MsgNotice MsgType = "m.notice"
 )
-
-// Hermes is how roomd reaches one bot's Hermes profile.
-type Hermes struct {
-	// BaseURL selects the profile: e.g. http://127.0.0.1:8642/p/ada-group
-	// (multiplexed gateway) or http://127.0.0.1:8651 (one port per profile).
-	BaseURL string `yaml:"base_url"`
-	KeyEnv  string `yaml:"key_env"`
-	// Model is optional; when empty the request omits it and the profile's
-	// default is used. It is NOT a profile selector.
-	Model string `yaml:"model"`
-
-	Key string `yaml:"-"` // resolved from KeyEnv
-}
-
-// Bot is one character: a Matrix account roomd posts as, plus the backend
-// that writes its replies (a Hermes profile, or a model roomd calls itself).
-type Bot struct {
-	Key            string `yaml:"-"` // map key, e.g. "ada"
-	Display        string `yaml:"display"`
-	MXID           string `yaml:"mxid"`
-	AccessTokenEnv string `yaml:"access_token_env"`
-	// RecoveryKeyEnv (optional, needs encryption.enabled) names the env var
-	// holding the account's recovery key; roomd reads the self-signing key
-	// from secret storage with it to cross-sign its own device.
-	RecoveryKeyEnv string  `yaml:"recovery_key_env"`
-	Backend        Backend `yaml:"backend"` // default hermes
-	Hermes         Hermes  `yaml:"hermes"`  // backend hermes only
-	Native         *Native `yaml:"native"`  // backend native only
-	Blurb          string  `yaml:"blurb"`
-
-	AccessToken string `yaml:"-"` // resolved from AccessTokenEnv
-	RecoveryKey string `yaml:"-"` // resolved from RecoveryKeyEnv when set
-}
-
-// Backend is what writes a bot's replies.
-type Backend string
-
-const (
-	// BackendHermes runs each turn on the bot's Hermes profile.
-	BackendHermes Backend = "hermes"
-	// BackendNative calls an OpenAI-compatible model directly; roomd builds
-	// the prompt and keeps the session history (internal/native).
-	BackendNative Backend = "native"
-)
-
-// Native is how roomd reaches the model of a bot with backend native.
-type Native struct {
-	BaseURL     string   `yaml:"base_url"` // OpenAI-compatible, including /v1
-	Model       string   `yaml:"model"`
-	KeyEnv      string   `yaml:"key_env"`
-	PersonaFile string   `yaml:"persona_file"` // relative to the config file
-	Temperature *float64 `yaml:"temperature"`  // omitted from the request when unset
-	MaxTokens   int      `yaml:"max_tokens"`   // omitted from the request when 0
-	// Vision attaches images to the model call. Without it a run with images
-	// is refused, and the orchestrator retries it with the images as notes.
-	Vision  bool          `yaml:"vision"`
-	History NativeHistory `yaml:"history"`
-	// Workers are the names (keys of the top-level workers block) this bot
-	// may delegate to. Empty: the bot gets no tools and only chats.
-	Workers []string `yaml:"workers"`
-	// MaxToolRounds is the most model calls one run makes, tool rounds
-	// included. MaxOpenTasks is the most tasks the bot may have running at
-	// once, across rooms and workers.
-	MaxToolRounds int `yaml:"max_tool_rounds"`
-	MaxOpenTasks  int `yaml:"max_open_tasks"`
-
-	Key     string `yaml:"-"` // resolved from KeyEnv
-	Persona string `yaml:"-"` // contents of PersonaFile, read by Load
-}
-
-// NativeHistory bounds a native session's stored history. When a session
-// reaches MaxMessages, the oldest messages are dropped down to DropTo in
-// one step, cutting at a user message.
-type NativeHistory struct {
-	MaxMessages int `yaml:"max_messages"`
-	DropTo      int `yaml:"drop_to"`
-}
-
-// Worker is a helper that native bots hand work to: a Hermes profile with
-// tools and skills and no persona.
-type Worker struct {
-	Name string `yaml:"-"`    // map key, e.g. "general"
-	Type string `yaml:"type"` // hermes, the only type
-	// Description is what a bot's model reads to choose this worker: one
-	// line saying what it is for.
-	Description string `yaml:"description"`
-	BaseURL     string `yaml:"base_url"` // the Hermes profile, e.g. http://127.0.0.1:8642/p/worker
-	KeyEnv      string `yaml:"key_env"`
-	Model       string `yaml:"model"` // optional, as for a Hermes bot
-	// InstructionsFile is sent as the run's instructions (relative to the
-	// config file).
-	InstructionsFile string        `yaml:"instructions_file"`
-	Timeout          time.Duration `yaml:"timeout"` // then the run is stopped and the task fails
-
-	Key          string `yaml:"-"` // resolved from KeyEnv
-	Instructions string `yaml:"-"` // contents of InstructionsFile, read by Load
-}
-
-// WorkerHermes is the worker type that runs on a Hermes profile.
-const WorkerHermes = "hermes"
-
-// Tasks configures delegated tasks, for every worker.
-type Tasks struct {
-	PollEvery time.Duration `yaml:"poll_every"` // how often a running task's run is read
-	// ResultInlineChars is the most result text a task notice carries;
-	// ResultMaxChars the most get_delegate_result returns.
-	ResultInlineChars int `yaml:"result_inline_chars"`
-	ResultMaxChars    int `yaml:"result_max_chars"`
-}
 
 // Router configures the optional LLM turn router (phase 2). With Enabled
 // false (or the block absent) roomd uses the deterministic turn rules alone
@@ -259,8 +158,8 @@ func (m Memory) RetainOn() bool { return m.Enabled && (m.Retain.Enabled == nil |
 type Room struct {
 	ID          string   `yaml:"id"`
 	Name        string   `yaml:"name"`     // a label for logs; optional
-	Bots        []string `yaml:"bots"`     // the cast: bot keys taking part (default: all bots)
-	Notifier    string   `yaml:"notifier"` // the bot that posts roomd's notices here (default: the first cast bot)
+	Bots        []string `yaml:"bots"`     // the cast: seated agents taking part (default: every seated agent)
+	Notifier    string   `yaml:"notifier"` // the agent that posts roomd's notices here (default: the first in the cast)
 	MaxBotTurns int      `yaml:"max_bot_turns"`
 	// BackgroundAfter: a run still going after this long continues in the
 	// background and the room moves on (nil: DefaultBackgroundAfter; 0:
@@ -369,7 +268,7 @@ func (c *Config) RoomIDs() []string {
 	return ids
 }
 
-// RoomsOf returns the ids of the rooms bot is in, in config order.
+// RoomsOf returns the ids of the rooms the seated agent bot is in, in config order.
 func (c *Config) RoomsOf(bot string) []string {
 	var ids []string
 	for _, r := range c.Rooms {
@@ -395,16 +294,23 @@ type Config struct {
 	HermesTimeout time.Duration `yaml:"hermes_timeout"`
 	// MediaDirs are the directories roomd may read image files from when a
 	// bot's reply names one (absolute paths; empty: never read files).
-	MediaDirs []string        `yaml:"media_dirs"`
-	Bots      map[string]*Bot `yaml:"bots"`
-	Router    Router          `yaml:"router"`
-	Memory    Memory          `yaml:"memory"`
-	// Workers are the helpers native bots delegate to, by name.
-	Workers    map[string]*Worker `yaml:"workers"`
-	Tasks      Tasks              `yaml:"tasks"`
-	CheckIn    CheckIn            `yaml:"check_in"`
-	Encryption Encryption         `yaml:"encryption"`
-	Tracing    Tracing            `yaml:"tracing"`
+	MediaDirs []string `yaml:"media_dirs"`
+	// Providers are the model endpoints native agents call, by name.
+	Providers map[string]*Provider `yaml:"providers"`
+	// Agents are every model-driven participant, by name: those with a seat
+	// are in rooms, those without one only run tasks delegated to them.
+	Agents     map[string]*Agent `yaml:"agents"`
+	Delegation Delegation        `yaml:"delegation"`
+	Router     Router            `yaml:"router"`
+	Memory     Memory            `yaml:"memory"`
+	CheckIn    CheckIn           `yaml:"check_in"`
+	Encryption Encryption        `yaml:"encryption"`
+	Tracing    Tracing           `yaml:"tracing"`
+
+	// LegacyKeys names the old-shape keys (bots, workers, tasks and the
+	// keys inside them) that Parse converted to the agents shape; empty for
+	// a config written in the agents shape. roomd logs them once at startup.
+	LegacyKeys []string `yaml:"-"`
 }
 
 // Tracing exports OpenTelemetry spans over OTLP/HTTP (internal/tracing).
@@ -476,10 +382,11 @@ const (
 	DefaultMaxToolRounds     = 4
 	DefaultMaxOpenTasks      = 3
 
-	DefaultWorkerTimeout     = 30 * time.Minute
+	DefaultAgentTimeout      = 30 * time.Minute
 	DefaultTaskPollEvery     = 5 * time.Second
 	DefaultResultInlineChars = 4000
 	DefaultResultMaxChars    = 8000
+	DefaultMaxDepth          = 3
 
 	DefaultMemoryBank        = "roomd-group"
 	DefaultRecallMaxTokens   = 400
@@ -497,11 +404,9 @@ const (
 	MinCheckInAfter = 10 * time.Minute
 )
 
-var (
-	botKeyRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,31}$`)
-	// workerNameRe: the model writes worker names in tool calls.
-	workerNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
-)
+// agentNameRe: models write agent names in tool calls, and a seated
+// agent's name is part of its session ids.
+var agentNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 
 // Load reads, defaults, resolves env secrets and validates the config at path.
 // Relative paths (state_db, encryption.store_dir, rules and persona files)
@@ -526,35 +431,13 @@ func Load(path string) (*Config, error) {
 		cfg.Router.LogFile = filepath.Join(dir, cfg.Router.LogFile)
 	}
 	var errs []error
-	for _, key := range cfg.BotKeys() {
-		n := cfg.Bots[key].Native
-		if n == nil {
-			continue
+	for _, name := range cfg.AgentNames() {
+		a := cfg.Agents[name]
+		if n := a.Native; n != nil {
+			n.Prompt = readText(dir, &n.PromptFile, "agents."+name+".native.prompt_file", &errs)
 		}
-		if !filepath.IsAbs(n.PersonaFile) {
-			n.PersonaFile = filepath.Join(dir, n.PersonaFile)
-		}
-		raw, err := os.ReadFile(n.PersonaFile)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("bots.%s.native.persona_file: %w", key, err))
-			continue
-		}
-		if n.Persona = strings.TrimSpace(string(raw)); n.Persona == "" {
-			errs = append(errs, fmt.Errorf("bots.%s.native.persona_file %s is empty", key, n.PersonaFile))
-		}
-	}
-	for _, name := range cfg.WorkerNames() {
-		wk := cfg.Workers[name]
-		if !filepath.IsAbs(wk.InstructionsFile) {
-			wk.InstructionsFile = filepath.Join(dir, wk.InstructionsFile)
-		}
-		raw, err := os.ReadFile(wk.InstructionsFile)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("workers.%s.instructions_file: %w", name, err))
-			continue
-		}
-		if wk.Instructions = strings.TrimSpace(string(raw)); wk.Instructions == "" {
-			errs = append(errs, fmt.Errorf("workers.%s.instructions_file %s is empty", name, wk.InstructionsFile))
+		if a.InstructionsFile != "" {
+			a.Instructions = readText(dir, &a.InstructionsFile, "agents."+name+".instructions_file", &errs)
 		}
 	}
 	for _, r := range cfg.Rooms {
@@ -576,51 +459,26 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-func isHTTPURL(s string) bool {
-	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+// readText reads the file at *path (made absolute against dir) and returns
+// its trimmed contents; a missing or empty file is an error under key.
+func readText(dir string, path *string, key string, errs *[]error) string {
+	if !filepath.IsAbs(*path) {
+		*path = filepath.Join(dir, *path)
+	}
+	raw, err := os.ReadFile(*path)
+	if err != nil {
+		*errs = append(*errs, fmt.Errorf("%s: %w", key, err))
+		return ""
+	}
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		*errs = append(*errs, fmt.Errorf("%s %s is empty", key, *path))
+	}
+	return text
 }
 
-// validate checks a native block; n is nil when the block is missing.
-func (n *Native) validate(where string, workers map[string]*Worker, lookupEnv func(string) (string, bool), fail func(string, ...any)) {
-	if n == nil {
-		fail("%s is required with backend native", where)
-		return
-	}
-	if !isHTTPURL(n.BaseURL) {
-		fail("%s.base_url must be an http(s) URL", where)
-	}
-	if strings.TrimSpace(n.Model) == "" {
-		fail("%s.model is required", where)
-	}
-	if strings.TrimSpace(n.PersonaFile) == "" {
-		fail("%s.persona_file is required", where)
-	}
-	if n.MaxTokens < 0 {
-		fail("%s.max_tokens must be >= 0", where)
-	}
-	if n.Temperature != nil && (*n.Temperature < 0 || *n.Temperature > 2) {
-		fail("%s.temperature must be between 0 and 2", where)
-	}
-	if h := n.History; h.MaxMessages < 2 || h.DropTo < 1 || h.DropTo >= h.MaxMessages {
-		fail("%s.history: need 1 <= drop_to < max_messages (got drop_to %d, max_messages %d)", where, h.DropTo, h.MaxMessages)
-	}
-	if n.MaxToolRounds < 2 {
-		fail("%s.max_tool_rounds must be at least 2 (a tool call and the reply after it)", where)
-	}
-	if n.MaxOpenTasks < 1 {
-		fail("%s.max_open_tasks must be at least 1", where)
-	}
-	seen := map[string]bool{}
-	for _, name := range n.Workers {
-		if seen[name] {
-			fail("%s.workers lists %q twice", where, name)
-		}
-		seen[name] = true
-		if _, ok := workers[name]; !ok {
-			fail("%s.workers: %q is not defined under workers", where, name)
-		}
-	}
-	n.Key = resolveEnv(lookupEnv, n.KeyEnv, where+".key_env", fail)
+func isHTTPURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 
 // Parse decodes and validates YAML. lookupEnv resolves secret env vars.
@@ -638,10 +496,17 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 			return nil, fmt.Errorf("these top-level keys are room settings now; set them in each room: %s", strings.Join(moved, ", "))
 		}
 	}
+	if err := checkShape(top); err != nil {
+		return nil, err
+	}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
-	var cfg Config
-	if err := dec.Decode(&cfg); err != nil {
+	var f file
+	if err := dec.Decode(&f); err != nil {
+		return nil, err
+	}
+	cfg := f.Config
+	if err := f.Legacy.convert(&cfg); err != nil {
 		return nil, err
 	}
 	cfg.applyDefaults()
@@ -673,56 +538,15 @@ func (c *Config) applyDefaults() {
 	if c.UserDisplay == "" {
 		c.UserDisplay = "Alex"
 	}
-	for _, b := range c.Bots {
-		if b == nil {
-			continue
-		}
-		if b.Backend == "" {
-			b.Backend = BackendHermes
-		}
-		if n := b.Native; n != nil {
-			if n.History.MaxMessages == 0 {
-				n.History.MaxMessages = DefaultNativeMaxMessages
-			}
-			if n.History.DropTo == 0 {
-				n.History.DropTo = DefaultNativeDropTo
-			}
-			if n.MaxToolRounds == 0 {
-				n.MaxToolRounds = DefaultMaxToolRounds
-			}
-			if n.MaxOpenTasks == 0 {
-				n.MaxOpenTasks = DefaultMaxOpenTasks
-			}
-		}
-	}
-	for _, wk := range c.Workers {
-		if wk == nil {
-			continue
-		}
-		if wk.Type == "" {
-			wk.Type = WorkerHermes
-		}
-		if wk.Timeout == 0 {
-			wk.Timeout = DefaultWorkerTimeout
-		}
-	}
-	if c.Tasks.PollEvery == 0 {
-		c.Tasks.PollEvery = DefaultTaskPollEvery
-	}
-	if c.Tasks.ResultInlineChars == 0 {
-		c.Tasks.ResultInlineChars = DefaultResultInlineChars
-	}
-	if c.Tasks.ResultMaxChars == 0 {
-		c.Tasks.ResultMaxChars = DefaultResultMaxChars
-	}
+	c.applyAgentDefaults()
 	for _, r := range c.Rooms {
 		if r == nil {
 			continue
 		}
 		if len(r.Bots) == 0 {
-			r.Bots = c.BotKeys()
+			r.Bots = c.SeatedNames()
 		} else {
-			sort.Strings(r.Bots) // stable order, like the top-level bots
+			sort.Strings(r.Bots) // stable order, like SeatedNames
 		}
 		if r.MaxBotTurns == 0 {
 			r.MaxBotTurns = DefaultMaxBotTurns
@@ -732,7 +556,7 @@ func (c *Config) applyDefaults() {
 			r.BackgroundAfter = &d
 		}
 		if r.Notifier == "" {
-			r.Notifier = keyList(r.Bots).first()
+			r.Notifier = first(r.Bots)
 		}
 		if r.RulesFile == "" {
 			r.RulesFile = DefaultRulesFile
@@ -812,23 +636,11 @@ func inherit[T any](p, top *T) *T {
 	return p
 }
 
-// BotKeys returns bot keys sorted, so iteration (system prompts, roster) is stable.
-func (c *Config) BotKeys() keyList {
-	keys := make(keyList, 0, len(c.Bots))
-	for k := range c.Bots {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-type keyList []string
-
-func (k keyList) first() string {
-	if len(k) == 0 {
+func first(names []string) string {
+	if len(names) == 0 {
 		return ""
 	}
-	return k[0]
+	return names[0]
 }
 
 func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
@@ -875,63 +687,7 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 	if c.HermesTimeout < 0 {
 		fail("hermes_timeout must be positive")
 	}
-	if len(c.Bots) == 0 {
-		fail("bots must define at least one bot")
-	}
-
-	names := map[string]string{strings.ToLower(c.UserDisplay): "user_display"}
-	mxids := map[string]string{c.User: "user"}
-	for _, key := range c.BotKeys() {
-		b := c.Bots[key]
-		if b == nil {
-			fail("bots.%s is empty", key)
-			continue
-		}
-		b.Key = key
-		if !botKeyRe.MatchString(key) {
-			fail("bot key %q must match %s (it is part of the Hermes session id)", key, botKeyRe)
-		}
-		if strings.TrimSpace(b.Display) == "" {
-			fail("bots.%s.display is required", key)
-		} else if prev, dup := names[strings.ToLower(b.Display)]; dup {
-			fail("bots.%s.display %q collides with %s", key, b.Display, prev)
-		} else {
-			names[strings.ToLower(b.Display)] = "bots." + key
-		}
-		if !isMXID(b.MXID) {
-			fail("bots.%s.mxid %q is not a Matrix user id", key, b.MXID)
-		} else if prev, dup := mxids[b.MXID]; dup {
-			fail("bots.%s.mxid %q collides with %s", key, b.MXID, prev)
-		} else {
-			mxids[b.MXID] = "bots." + key
-		}
-		b.AccessToken = resolveEnv(lookupEnv, b.AccessTokenEnv, "bots."+key+".access_token_env", fail)
-		if b.RecoveryKeyEnv != "" {
-			if !c.Encryption.Enabled {
-				fail("bots.%s.recovery_key_env needs encryption.enabled", key)
-			} else {
-				b.RecoveryKey = resolveEnv(lookupEnv, b.RecoveryKeyEnv, "bots."+key+".recovery_key_env", fail)
-			}
-		}
-		switch b.Backend {
-		case BackendHermes:
-			if b.Native != nil {
-				fail("bots.%s: a native block needs backend: native", key)
-			}
-			if !isHTTPURL(b.Hermes.BaseURL) {
-				fail("bots.%s.hermes.base_url must be an http(s) URL", key)
-			}
-			b.Hermes.Key = resolveEnv(lookupEnv, b.Hermes.KeyEnv, "bots."+key+".hermes.key_env", fail)
-		case BackendNative:
-			if b.Hermes != (Hermes{}) {
-				fail("bots.%s: backend native takes a native block, not a hermes block", key)
-			}
-			b.Native.validate("bots."+key+".native", c.Workers, lookupEnv, fail)
-		default:
-			fail("bots.%s.backend %q must be hermes or native", key, b.Backend)
-		}
-	}
-	c.validateWorkers(lookupEnv, fail)
+	c.validateAgents(lookupEnv, fail)
 	if t := &c.Tracing; t.Enabled {
 		if !isHTTPURL(t.Endpoint) {
 			fail("tracing.endpoint must be an http(s) URL")
@@ -975,17 +731,13 @@ func (c *Config) validateRooms(fail func(string, ...any)) {
 		where := "room " + r.Label()
 		inCast := map[string]bool{}
 		for _, b := range r.Bots {
-			if _, ok := c.Bots[b]; !ok {
-				fail("%s: bots: %q is not a bot key", where, b)
-			}
+			c.checkSeated(where+": bots", b, fail)
 			if inCast[b] {
 				fail("%s: bots: %q listed twice", where, b)
 			}
 			inCast[b] = true
 		}
-		if _, ok := c.Bots[r.Notifier]; !ok {
-			fail("%s: notifier %q is not a bot key", where, r.Notifier)
-		} else if !inCast[r.Notifier] {
+		if c.checkSeated(where+": notifier", r.Notifier, fail) && !inCast[r.Notifier] {
 			fail("%s: notifier %q is not in the room's bots %v (it must be in the room to post there)", where, r.Notifier, r.Bots)
 		}
 		if r.MaxBotTurns < 1 {
@@ -1057,54 +809,6 @@ func (ci CheckIn) resolve(where string, fail func(string, ...any)) CheckInConfig
 	}
 	out.Schedule = checkin.Schedule{After: after, Jitter: jitter, Quiet: quiet, Loc: loc}
 	return out
-}
-
-// WorkerNames returns the worker names, sorted.
-func (c *Config) WorkerNames() []string {
-	names := make([]string, 0, len(c.Workers))
-	for n := range c.Workers {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names
-}
-
-func (c *Config) validateWorkers(lookupEnv func(string) (string, bool), fail func(string, ...any)) {
-	for _, name := range c.WorkerNames() {
-		wk := c.Workers[name]
-		where := "workers." + name
-		if wk == nil {
-			fail("%s is empty", where)
-			continue
-		}
-		wk.Name = name
-		if !workerNameRe.MatchString(name) {
-			fail("worker name %q must match %s (the model writes it in tool calls)", name, workerNameRe)
-		}
-		if wk.Type != WorkerHermes {
-			fail("%s.type %q must be %s", where, wk.Type, WorkerHermes)
-		}
-		if strings.TrimSpace(wk.Description) == "" {
-			fail("%s.description is required (the model reads it to choose a worker)", where)
-		}
-		if !isHTTPURL(wk.BaseURL) {
-			fail("%s.base_url must be an http(s) URL", where)
-		}
-		if strings.TrimSpace(wk.InstructionsFile) == "" {
-			fail("%s.instructions_file is required", where)
-		}
-		if wk.Timeout < 0 {
-			fail("%s.timeout must be positive", where)
-		}
-		wk.Key = resolveEnv(lookupEnv, wk.KeyEnv, where+".key_env", fail)
-	}
-	t := c.Tasks
-	if t.PollEvery < 0 {
-		fail("tasks.poll_every must be positive")
-	}
-	if t.ResultInlineChars < 1 || t.ResultMaxChars < t.ResultInlineChars {
-		fail("tasks: need 1 <= result_inline_chars <= result_max_chars (got %d and %d)", t.ResultInlineChars, t.ResultMaxChars)
-	}
 }
 
 // Duration is a time.Duration ("20s", "1m30s") that also accepts a bare 0,
@@ -1218,12 +922,12 @@ var bankIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$`)
 // PlaceholderBlurb is the blurb the example config ships with.
 const PlaceholderBlurb = "One-line character description"
 
-// MissingBlurbs returns the bot keys whose blurb is empty or still the
+// MissingBlurbs returns the seated agents whose blurb is empty or still the
 // example placeholder. The router tells characters apart by their blurbs.
 func (c *Config) MissingBlurbs() []string {
 	var keys []string
-	for _, k := range c.BotKeys() {
-		if b := strings.TrimSpace(c.Bots[k].Blurb); b == "" || strings.EqualFold(b, PlaceholderBlurb) {
+	for _, k := range c.SeatedNames() {
+		if b := strings.TrimSpace(c.Agents[k].Blurb); b == "" || strings.EqualFold(b, PlaceholderBlurb) {
 			keys = append(keys, k)
 		}
 	}

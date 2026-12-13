@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -43,8 +44,8 @@ func TestParseDefaultsAndSecrets(t *testing.T) {
 	if c.MsgType != MsgText || c.UserDisplay != "Alex" || c.HermesTimeout != DefaultHermesTimeout {
 		t.Fatalf("defaults not applied: %+v", c)
 	}
-	if c.Bots["cleo"].AccessToken != "tu" || c.Bots["cleo"].Hermes.Key != "ku" || c.Bots["cleo"].Key != "cleo" {
-		t.Fatalf("secrets not resolved: %+v", c.Bots["cleo"])
+	if a := c.Agents["cleo"]; a.Seat.AccessToken != "tu" || a.Hermes.Key != "ku" || a.Name != "cleo" {
+		t.Fatalf("secrets not resolved: %+v", a)
 	}
 }
 
@@ -75,8 +76,8 @@ func TestEncryption(t *testing.T) {
 	withRecovery := strings.Replace(on, "access_token_env: T_ADA", "access_token_env: T_ADA\n    recovery_key_env: R_ADA", 1)
 	withKey["R_ADA"] = "EsTx key"
 	c, err = Parse([]byte(withRecovery), env(withKey))
-	if err != nil || c.Bots["ada"].RecoveryKey != "EsTx key" || c.Bots["cleo"].RecoveryKey != "" {
-		t.Fatalf("recovery key: %v %+v", err, c.Bots["ada"])
+	if err != nil || c.Agents["ada"].Seat.RecoveryKey != "EsTx key" || c.Agents["cleo"].Seat.RecoveryKey != "" {
+		t.Fatalf("recovery key: %v %+v", err, c.Agents["ada"])
 	}
 	off := strings.Replace(good, "access_token_env: T_ADA", "access_token_env: T_ADA\n    recovery_key_env: R_ADA", 1)
 	if _, err := Parse([]byte(off), env(withKey)); err == nil || !strings.Contains(err.Error(), "recovery_key_env needs encryption.enabled") {
@@ -106,7 +107,7 @@ func TestParseRejects(t *testing.T) {
 		{"alias instead of room id", strings.Replace(good, "!abc:example.com", "#group:example.com", 1), allEnv, "not a room id"},
 		{"display collides with user", good + "user_display: Ada\n", allEnv, "collides"},
 		{"display collides case-insensitive", strings.Replace(good, "display: Cleo", "display: ADA", 1), allEnv, "collides"},
-		{"bad bot key", strings.Replace(good, "  cleo:\n", "  Cleo-Bot:\n", 1), allEnv, "bot key"},
+		{"bad bot key", strings.Replace(good, "  cleo:\n", "  Cleo-Bot:\n", 1), allEnv, "agent name \"Cleo-Bot\" must match"},
 		{"router enabled without key env", good + routerOn, allEnv, "ROOMD_ROUTER_KEY is not set"},
 		{"router enabled without model", good + strings.Replace(routerOn, "  model: flash\n", "", 1), withRouterKey, "router.model"},
 		{"router enabled with bad url", good + strings.Replace(routerOn, "https://api.example.com/v1", "api.example.com", 1), withRouterKey, "router.base_url"},
@@ -168,12 +169,13 @@ func TestRouterConfig(t *testing.T) {
 	}
 }
 
-// The shipped example loads as it is, given every env var it names and the
-// files it points at: the shipped rules and worker files, and stand-ins for
-// the git-ignored persona and per-room rules files.
-func TestShippedExampleConfigLoads(t *testing.T) {
+// loadExample loads the example config at path as it is, given every env
+// var it names and the files it points at: the shipped rules and worker
+// files, and stand-ins for the git-ignored persona and per-room rules files.
+func loadExample(t *testing.T, path string) (*Config, string) {
+	t.Helper()
 	dir := t.TempDir()
-	example, err := os.ReadFile("../../deploy/roomd.example.yaml")
+	example, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +185,7 @@ func TestShippedExampleConfigLoads(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, m := range regexp.MustCompile(`(?m)^\s*(?:persona_file|rules_file|instructions_file):\s*(\S+)`).FindAllSubmatch(example, -1) {
+	for _, m := range regexp.MustCompile(`(?m)^\s*(?:prompt_file|persona_file|rules_file|instructions_file):\s*(\S+)`).FindAllSubmatch(example, -1) {
 		if f := string(m[1]); files[f] == nil {
 			files[f] = []byte("Stand-in for " + f + ", {{name}}.")
 		}
@@ -203,11 +205,66 @@ func TestShippedExampleConfigLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Bots) == 0 || c.HermesTimeout != 5*time.Minute || len(c.Rooms) == 0 || !strings.Contains(c.Rooms[0].Rules, "{{name}}") {
-		t.Fatalf("unexpected example config: bots=%d timeout=%v rooms=%d", len(c.Bots), c.HermesTimeout, len(c.Rooms))
+	return c, dir
+}
+
+func TestShippedExampleConfigLoads(t *testing.T) {
+	c, dir := loadExample(t, "../../deploy/roomd.example.yaml")
+	if len(c.SeatedNames()) == 0 || len(c.LegacyKeys) > 0 || c.HermesTimeout != 5*time.Minute || len(c.Rooms) == 0 || !strings.Contains(c.Rooms[0].Rules, "{{name}}") {
+		t.Fatalf("unexpected example config: seated=%v legacy=%v timeout=%v rooms=%d", c.SeatedNames(), c.LegacyKeys, c.HermesTimeout, len(c.Rooms))
 	}
 	if c.StateDB != filepath.Join(dir, "roomd.db") {
 		t.Fatalf("state_db not resolved relative to config: %s", c.StateDB)
+	}
+}
+
+// The example in the old shape (bots, workers, tasks) and the shipped one
+// in the agents shape load to the same agents, rooms and delegation.
+func TestOldAndNewExampleLoadTheSame(t *testing.T) {
+	type view struct {
+		Agent
+		Provider Provider
+	}
+	views := func(c *Config, dir string) map[string]view {
+		out := map[string]view{}
+		for name, a := range c.Agents {
+			v := view{Agent: *a}
+			v.Seat = nil
+			if a.Seat != nil {
+				s := *a.Seat
+				v.Seat = &s
+			}
+			if a.Native != nil {
+				n := *a.Native
+				v.Provider = Provider{API: n.P.API, BaseURL: n.P.BaseURL, Key: n.P.Key} // names and env var names may differ
+				n.Provider, n.P = "", nil
+				n.PromptFile = strings.TrimPrefix(n.PromptFile, dir)
+				v.Native = &n
+			}
+			v.InstructionsFile = strings.TrimPrefix(a.InstructionsFile, dir)
+			if a.Hermes != nil {
+				h := *a.Hermes
+				v.Hermes = &h
+			}
+			out[name] = v
+		}
+		return out
+	}
+	oldC, oldDir := loadExample(t, "testdata/old-shape.yaml")
+	newC, newDir := loadExample(t, "../../deploy/roomd.example.yaml")
+	if len(oldC.LegacyKeys) == 0 || len(newC.LegacyKeys) != 0 {
+		t.Fatalf("legacy keys: old %q, new %q", oldC.LegacyKeys, newC.LegacyKeys)
+	}
+	if o, n := views(oldC, oldDir), views(newC, newDir); !reflect.DeepEqual(o, n) {
+		t.Fatalf("agents differ:\nold %+v\nnew %+v", o, n)
+	}
+	if oldC.Delegation != newC.Delegation {
+		t.Fatalf("delegation: old %+v, new %+v", oldC.Delegation, newC.Delegation)
+	}
+	for i := range oldC.Rooms {
+		if o, n := oldC.Rooms[i], newC.Rooms[i]; !slices.Equal(o.Bots, n.Bots) || o.Notifier != n.Notifier {
+			t.Fatalf("room %d: old %v/%s, new %v/%s", i, o.Bots, o.Notifier, n.Bots, n.Notifier)
+		}
 	}
 }
 
@@ -221,7 +278,7 @@ func TestMissingBlurbs(t *testing.T) {
 	if got := c.MissingBlurbs(); len(got) != 1 || got[0] != "ada" {
 		t.Fatalf("MissingBlurbs = %v, want [ada]", got)
 	}
-	c.Bots["ada"].Blurb = " " + PlaceholderBlurb
+	c.Agents["ada"].Blurb = " " + PlaceholderBlurb
 	if got := c.MissingBlurbs(); len(got) != 1 || got[0] != "ada" {
 		t.Fatalf("placeholder not detected: %v", got)
 	}
@@ -429,30 +486,38 @@ var withEve = func() map[string]string {
 	return m
 }()
 
-func TestNativeBackend(t *testing.T) {
+// The old shape: a native bot becomes a seated native agent with its own
+// provider; its workers become delegates_to with the delegation tools.
+func TestLegacyNativeBot(t *testing.T) {
 	c, err := Parse([]byte(good+nativeBot), env(withEve))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Bots["ada"].Backend != BackendHermes {
-		t.Fatalf("ada backend %q, want the hermes default", c.Bots["ada"].Backend)
+	if c.Agents["ada"].Backend != BackendHermes {
+		t.Fatalf("ada backend %q, want the hermes default", c.Agents["ada"].Backend)
 	}
-	v := c.Bots["eve"]
-	if v.Backend != BackendNative || v.Native.Key != "ke" || v.Native.Temperature != nil || v.Native.MaxTokens != 0 ||
+	v := c.Agents["eve"]
+	if v.Backend != BackendNative || v.Native.P.Key != "ke" || v.Native.P.BaseURL != "https://api.example.com/v1" ||
+		v.Native.Temperature != nil || v.Native.MaxTokens != 0 || v.Native.PromptFile != "personas/eve.md" || len(v.Tools) != 0 ||
 		v.Native.History != (NativeHistory{MaxMessages: DefaultNativeMaxMessages, DropTo: DefaultNativeDropTo}) {
 		t.Fatalf("eve %+v native %+v", v, v.Native)
 	}
+	want := []string{"bots (now agents with a seat)", "bots.*.native.base_url and key_env (now a providers entry, named by native.provider)",
+		"bots.*.native.persona_file (now native.prompt_file)"}
+	if !slices.Equal(c.LegacyKeys, want) {
+		t.Fatalf("legacy keys %q", c.LegacyKeys)
+	}
 }
 
-func TestNativeBackendRejects(t *testing.T) {
+func TestLegacyNativeBotRejects(t *testing.T) {
 	tests := []struct{ name, yaml, wantErr string }{
 		{"unknown backend", strings.Replace(nativeBot, "backend: native", "backend: pi", 1), `backend "pi" must be hermes or native`},
-		{"native without block", strings.SplitAfter(nativeBot, "backend: native\n")[0], "bots.eve.native is required"},
+		{"native without block", strings.SplitAfter(nativeBot, "backend: native\n")[0], "agents.eve.native is required"},
 		{"native with hermes block", nativeBot + "    hermes: { base_url: http://x, key_env: K_EVE }\n", "not a hermes block"},
 		{"hermes with native block", strings.Replace(nativeBot, "    backend: native\n", "    hermes: { base_url: http://x, key_env: K_EVE }\n", 1), "needs backend: native"},
 		{"no model", strings.Replace(nativeBot, "      model: flash\n", "", 1), "native.model is required"},
-		{"bad url", strings.Replace(nativeBot, "https://api.example.com/v1", "api.example.com", 1), "native.base_url"},
-		{"no persona", strings.Replace(nativeBot, "      persona_file: personas/eve.md\n", "", 1), "persona_file is required"},
+		{"bad url", strings.Replace(nativeBot, "https://api.example.com/v1", "api.example.com", 1), "providers.eve.base_url"},
+		{"no persona", strings.Replace(nativeBot, "      persona_file: personas/eve.md\n", "", 1), "prompt_file is required"},
 		{"missing key", strings.Replace(nativeBot, "K_EVE", "K_NOPE", 1), "K_NOPE is not set"},
 		{"drop_to too big", nativeBot + "      history: { max_messages: 20, drop_to: 20 }\n", "drop_to < max_messages"},
 		{"temperature", nativeBot + "      temperature: 3\n", "temperature"},
@@ -480,7 +545,7 @@ tasks:
   poll_every: 2s
 `
 
-func TestWorkers(t *testing.T) {
+func TestLegacyWorkers(t *testing.T) {
 	e := map[string]string{"K_WORKER": "kw"}
 	for k, v := range withEve {
 		e[k] = v
@@ -489,16 +554,21 @@ func TestWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := c.Bots["eve"].Native
-	if n.MaxToolRounds != DefaultMaxToolRounds || n.MaxOpenTasks != DefaultMaxOpenTasks || len(n.Workers) != 1 {
-		t.Fatalf("native %+v", n)
+	eve := c.Agents["eve"]
+	if eve.Native.MaxToolRounds != DefaultMaxToolRounds || eve.MaxOpenTasks != DefaultMaxOpenTasks ||
+		!slices.Equal(eve.DelegatesTo, []string{"general"}) || !slices.Equal(eve.Tools, delegationSet) {
+		t.Fatalf("eve %+v", eve)
 	}
-	wk := c.Workers["general"]
-	if wk.Name != "general" || wk.Type != WorkerHermes || wk.Key != "kw" || wk.Timeout != DefaultWorkerTimeout {
+	wk := c.Agents["general"]
+	if wk.Name != "general" || wk.Seated() || wk.Backend != BackendHermes || wk.Hermes.Key != "kw" || wk.Timeout != DefaultAgentTimeout {
 		t.Fatalf("worker %+v", wk)
 	}
-	if c.Tasks != (Tasks{PollEvery: 2 * time.Second, ResultInlineChars: DefaultResultInlineChars, ResultMaxChars: DefaultResultMaxChars}) {
-		t.Fatalf("tasks %+v", c.Tasks)
+	if c.Delegation != (Delegation{PollEvery: 2 * time.Second, ResultInlineChars: DefaultResultInlineChars,
+		ResultMaxChars: DefaultResultMaxChars, MaxDepth: DefaultMaxDepth}) {
+		t.Fatalf("delegation %+v", c.Delegation)
+	}
+	if !slices.Contains(c.LegacyKeys, "workers (now agents without a seat)") || !slices.Contains(c.LegacyKeys, "tasks (now delegation)") {
+		t.Fatalf("legacy keys %q", c.LegacyKeys)
 	}
 
 	bad := []struct{ name, yaml, wantErr string }{
@@ -507,10 +577,11 @@ func TestWorkers(t *testing.T) {
 		{"no description", strings.Replace(workersBlock, "    description: \"Looks things up.\"\n", "", 1), "description is required"},
 		{"no key", strings.Replace(workersBlock, "K_WORKER", "K_NOPE", 1), "K_NOPE is not set"},
 		{"inline over max", workersBlock + "  result_inline_chars: 9000\n", "result_inline_chars <= result_max_chars"},
+		{"same name as a bot", strings.Replace(workersBlock, "  general:", "  ada:", 1), "workers.ada: a bot has the same name"},
 	}
 	for _, tt := range bad {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Parse([]byte(good+nativeBot+tt.yaml), env(e))
+			_, err := Parse([]byte(good+nativeBot+"      workers: [general]\n"+tt.yaml), env(e))
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
 			}
@@ -518,8 +589,8 @@ func TestWorkers(t *testing.T) {
 	}
 }
 
-// Load reads the persona file, relative to the config's folder.
-func TestNativePersonaFile(t *testing.T) {
+// Load reads the prompt file, relative to the config's folder.
+func TestNativePromptFile(t *testing.T) {
 	for k, v := range withEve {
 		t.Setenv(k, v)
 	}
@@ -535,19 +606,19 @@ func TestNativePersonaFile(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "rules/rules.md", "rules")
 	write(t, dir, "roomd.yaml", good+nativeBot)
-	if _, err := Load(filepath.Join(dir, "roomd.yaml")); err == nil || !strings.Contains(err.Error(), "persona_file") {
-		t.Fatalf("missing persona file: err = %v", err)
+	if _, err := Load(filepath.Join(dir, "roomd.yaml")); err == nil || !strings.Contains(err.Error(), "agents.eve.native.prompt_file") {
+		t.Fatalf("missing prompt file: err = %v", err)
 	}
 	write(t, dir, "personas/eve.md", "  \n")
 	if _, err := Load(filepath.Join(dir, "roomd.yaml")); err == nil || !strings.Contains(err.Error(), "is empty") {
-		t.Fatalf("empty persona file: err = %v", err)
+		t.Fatalf("empty prompt file: err = %v", err)
 	}
 	write(t, dir, "personas/eve.md", "You are Eve.\n")
 	c, err := Load(filepath.Join(dir, "roomd.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := c.Bots["eve"].Native; n.Persona != "You are Eve." || n.PersonaFile != filepath.Join(dir, "personas/eve.md") {
-		t.Fatalf("persona %q from %s", n.Persona, n.PersonaFile)
+	if n := c.Agents["eve"].Native; n.Prompt != "You are Eve." || n.PromptFile != filepath.Join(dir, "personas/eve.md") {
+		t.Fatalf("prompt %q from %s", n.Prompt, n.PromptFile)
 	}
 }
