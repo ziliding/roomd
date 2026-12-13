@@ -228,7 +228,7 @@ func TestExampleHeadlessNativeGeneralLoads(t *testing.T) {
 	s := string(raw)
 	start := strings.Index(s, "\n  general:\n")
 	commented := strings.Index(s, "  # general:\n")
-	end := strings.Index(s, "  # Later phases")
+	end := strings.Index(s, "  # A later phase")
 	if start < 0 || commented < start || end < commented {
 		t.Fatal("the example no longer has a Hermes general followed by a commented native one")
 	}

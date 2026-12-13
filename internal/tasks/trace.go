@@ -10,21 +10,30 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 )
 
-// startSpan opens task t's span: a root span, linked to the span on ctx
-// (the delegate tool call) when there is one. That span's ids are also
-// recorded as roomd.delegate.trace_id and roomd.delegate.span_id, because
-// Phoenix drops span links. A task followed again after a restart gets a
-// new span marked roomd.resumed, with neither. The worker's run is started
-// under the returned context, so its span is the task's child.
-func (m *Manager) startSpan(ctx context.Context, t transcript.Task, input string, resumed bool) context.Context {
-	opts := []trace.SpanStartOption{trace.WithNewRoot(), trace.WithAttributes(
+// startSpan opens task t's span. A delegate task's span is a root span,
+// linked to the span on ctx (the delegate tool call) when there is one;
+// that span's ids are also recorded as roomd.delegate.trace_id and
+// roomd.delegate.span_id, because Phoenix drops span links. An ask task's
+// span is a child of the span on ctx (the ask tool call): the caller waits
+// for it. A task followed again after a restart gets a new root span
+// marked roomd.resumed, with neither. Every task span records its session
+// (roomd.session_id, and the backend's id as session.id) and its depth.
+// The agent's run is started under the returned context, so its span is
+// the task's child.
+func (m *Manager) startSpan(ctx context.Context, t transcript.Task, backendSID, input string, resumed bool) context.Context {
+	opts := []trace.SpanStartOption{trace.WithAttributes(
 		tracing.Kind(tracing.KindAgent),
 		attribute.String("roomd.task_id", t.ID), attribute.String("roomd.room", t.RoomID),
-		attribute.String("roomd.bot", t.Bot), attribute.String("roomd.worker", t.Worker),
-		attribute.String(tracing.SessionID, t.WorkerSID), attribute.String("roomd.follow_up_of", t.FollowUpOf),
+		attribute.String("roomd.bot", t.Bot), attribute.String("roomd.agent", t.Agent),
+		attribute.String("roomd.mode", t.Mode), attribute.String("roomd.session_id", t.SessionID),
+		attribute.Int("roomd.depth", t.Depth), attribute.String(tracing.SessionID, backendSID),
 		attribute.String(tracing.InputValue, input), attribute.Bool("roomd.resumed", resumed),
 	)}
-	if l := trace.LinkFromContext(ctx); l.SpanContext.IsValid() && !resumed {
+	child := t.Mode == transcript.ModeAsk && !resumed
+	if !child {
+		opts = append(opts, trace.WithNewRoot())
+	}
+	if l := trace.LinkFromContext(ctx); l.SpanContext.IsValid() && !child && !resumed {
 		opts = append(opts, trace.WithLinks(l), trace.WithAttributes(
 			attribute.String("roomd.delegate.trace_id", l.SpanContext.TraceID().String()),
 			attribute.String("roomd.delegate.span_id", l.SpanContext.SpanID().String())))
@@ -39,7 +48,7 @@ func (m *Manager) startSpan(ctx context.Context, t transcript.Task, input string
 	return spanCtx
 }
 
-// setSpanRun records the worker's run id on task id's span.
+// setSpanRun records the agent's run id on task id's span.
 func (m *Manager) setSpanRun(id, runID string) {
 	if span := m.span(id); span != nil {
 		span.SetAttributes(attribute.String("roomd.run_id", runID))

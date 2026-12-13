@@ -1,6 +1,6 @@
 // Package transcript persists each room's message log, every bot's "seen up
 // to" cursor, every bot's Hermes session generation, the session history of
-// native bots and their delegated tasks in SQLite.
+// native agents, and the sessions and tasks of delegation in SQLite.
 //
 // Cursor semantics: a bot's cursor is the highest transcript seq that has been
 // delivered to its Hermes session (the upper bound of the delta it was sent),
@@ -87,7 +87,22 @@ CREATE TABLE IF NOT EXISTS native_messages (
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY (session_id, seq)
 );
-CREATE TABLE IF NOT EXISTS tasks (
+CREATE TABLE IF NOT EXISTS sessions (
+	n           INTEGER PRIMARY KEY AUTOINCREMENT,
+	id          TEXT NOT NULL UNIQUE,
+	caller      TEXT NOT NULL,
+	agent       TEXT NOT NULL,
+	backend_sid TEXT NOT NULL,
+	created_at  INTEGER NOT NULL,
+	used_at     INTEGER NOT NULL
+);
+` + tasksTable + `
+CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
+`
+
+// tasksTable is the current shape of the tasks table. migrateTasks brings
+// an older one (with worker_sid and follow_up_of) to it.
+const tasksTable = `CREATE TABLE IF NOT EXISTS tasks (
 	n            INTEGER PRIMARY KEY AUTOINCREMENT,
 	id           TEXT NOT NULL UNIQUE,
 	room_id      TEXT NOT NULL,
@@ -95,19 +110,18 @@ CREATE TABLE IF NOT EXISTS tasks (
 	request      TEXT NOT NULL,
 	request_from TEXT NOT NULL,
 	reply_to     TEXT NOT NULL,
-	worker       TEXT NOT NULL,
+	agent        TEXT NOT NULL,
 	task         TEXT NOT NULL,
-	follow_up_of TEXT NOT NULL DEFAULT '',
-	worker_sid   TEXT NOT NULL,
+	session_id   TEXT NOT NULL,
+	mode         TEXT NOT NULL DEFAULT 'delegate',
+	depth        INTEGER NOT NULL DEFAULT 2,
 	run_id       TEXT NOT NULL DEFAULT '',
 	status       TEXT NOT NULL,
 	result       TEXT NOT NULL DEFAULT '',
 	created_at   INTEGER NOT NULL,
 	ended_at     INTEGER NOT NULL DEFAULT 0,
 	noticed_at   INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
-`
+);`
 
 // Open opens (creating if needed) the store at path. Use ":memory:" in tests.
 func Open(ctx context.Context, path string) (*Store, error) {
@@ -131,6 +145,14 @@ func Open(ctx context.Context, path string) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("transcript migrate %s: %w", col, err)
 		}
+	}
+	if err := migrateTasks(ctx, db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("transcript migrate tasks: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS tasks_session ON tasks(session_id)`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("transcript init: %w", err)
 	}
 	return &Store{db: db}, nil
 }

@@ -233,7 +233,19 @@ func (f *fakeTasks) Delegate(_ context.Context, m tasks.RunMeta, req tasks.Deleg
 		return transcript.Task{}, &tasks.ToolError{Msg: "too many tasks"}
 	}
 	f.delegated, f.metas = append(f.delegated, req), append(f.metas, m)
-	return transcript.Task{ID: "t_1", Status: transcript.TaskRunning}, nil
+	return transcript.Task{ID: "t_1", SessionID: "s_1", Status: transcript.TaskRunning}, nil
+}
+
+func (f *fakeTasks) Ask(_ context.Context, m tasks.RunMeta, req tasks.DelegateRequest) (tasks.AskResult, error) {
+	f.delegated, f.metas = append(f.delegated, req), append(f.metas, m)
+	return tasks.AskResult{TaskID: "t_2", Session: or(req.Session, "s_2"), Status: transcript.TaskCompleted, Result: "the answer"}, nil
+}
+
+func or(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
 }
 
 func (f *fakeTasks) Result(_ context.Context, bot, id string) (tasks.ResultView, error) {
@@ -242,9 +254,10 @@ func (f *fakeTasks) Result(_ context.Context, bot, id string) (tasks.ResultView,
 
 func (f *fakeTasks) Cancel(context.Context, string, string) error { return nil }
 
-func withTools(ft *fakeTasks, workers ...WorkerInfo) func(*Options) {
+func withTools(ft *fakeTasks, targets ...AgentInfo) func(*Options) {
 	return func(o *Options) {
-		o.Bot, o.UserName, o.Tasks, o.Workers, o.MaxToolRounds, o.MaxOpenTasks = "eve", "Alex", ft, workers, 3, 2
+		o.Bot, o.UserName, o.Tasks, o.Delegates, o.MaxToolRounds, o.MaxOpenTasks = "eve", "Alex", ft, targets, 3, 2
+		o.DelegationTools = []string{ToolDelegate, ToolGetResult, ToolCancel}
 	}
 }
 
@@ -257,7 +270,7 @@ func TestToolLoopDelegatesAndStoresTheRounds(t *testing.T) {
 		return nativetest.Reply{Content: "On it."}
 	}
 	ft := &fakeTasks{}
-	r, _ := newRunner(t, srv, withTools(ft, WorkerInfo{Name: "general", Description: "General helper."}))
+	r, _ := newRunner(t, srv, withTools(ft, AgentInfo{Name: "general", Description: "General helper."}))
 	ctx := tasks.WithRunMeta(context.Background(), tasks.RunMeta{RoomID: "!r", BotKey: "eve", ReplyTo: "$ask"})
 	id, err := r.Start(ctx, "s1", "rules for eve", "check the image server please")
 	if err != nil {
@@ -282,30 +295,83 @@ func TestToolLoopDelegatesAndStoresTheRounds(t *testing.T) {
 	second := reqs[1].Messages
 	call, res := second[len(second)-2], second[len(second)-1]
 	if call.Role != "assistant" || len(call.ToolCalls) != 1 || res.Role != "tool" || res.ToolCallID != "c1" ||
-		res.Content != `{"status":"running","task_id":"t_1"}` {
+		res.Content != `{"session":"s_1","status":"running","task_id":"t_1"}` {
 		t.Fatalf("second call ends with %+v, %+v", call, res)
 	}
 	// The next run sees the whole exchange from the history.
 	finish(t, r, "s1", "thanks")
 	got := roles(srv.Requests()[2].Messages[1:])
-	want := `user:check the image server please | assistant: | tool:{"status":"running","task_id":"t_1"} | assistant:On it. | user:thanks`
+	want := `user:check the image server please | assistant: | tool:{"session":"s_1","status":"running","task_id":"t_1"} | assistant:On it. | user:thanks`
 	if got != want {
 		t.Fatalf("history\n got %s\nwant %s", got, want)
 	}
 }
 
-func TestToolSchemaNamesWorkersOnlyWhenThereAreSeveral(t *testing.T) {
-	one := toolSchemas([]WorkerInfo{{Name: "general", Description: "g"}})
-	if _, ok := one[0].Function.Parameters["properties"].(map[string]any)["worker"]; ok {
-		t.Fatal("one worker: the delegate schema has a worker property")
+func TestToolSchemaNamesAgentsOnlyWhenThereAreSeveral(t *testing.T) {
+	all := []string{ToolCancel, ToolAsk, ToolDelegate, ToolGetResult}
+	one := toolSchemas([]AgentInfo{{Name: "general", Description: "g"}}, all)
+	if _, ok := one[0].Function.Parameters["properties"].(map[string]any)["agent"]; ok {
+		t.Fatal("one target: the delegate schema has an agent property")
 	}
-	two := toolSchemas([]WorkerInfo{{Name: "general", Description: "g"}, {Name: "coder", Description: "c"}})
-	w, ok := two[0].Function.Parameters["properties"].(map[string]any)["worker"].(map[string]any)
-	if !ok || strings.Join(w["enum"].([]string), ",") != "general,coder" || !strings.Contains(w["description"].(string), "coder: c") {
-		t.Fatalf("two workers: worker property %+v", w)
+	two := toolSchemas([]AgentInfo{{Name: "general", Description: "g"}, {Name: "coder", Description: "c"}}, all)
+	var names []string
+	for _, tool := range two {
+		names = append(names, tool.Function.Name)
 	}
-	if req := two[0].Function.Parameters["required"].([]string); strings.Join(req, ",") != "task,worker" {
-		t.Fatalf("required %v", req)
+	if strings.Join(names, ",") != "delegate,ask,get_delegate_result,cancel_delegate" {
+		t.Fatalf("tools %v", names)
+	}
+	for _, tool := range two[:2] {
+		props := tool.Function.Parameters["properties"].(map[string]any)
+		a, ok := props["agent"].(map[string]any)
+		if !ok || strings.Join(a["enum"].([]string), ",") != "general,coder" || !strings.Contains(a["description"].(string), "coder: c") {
+			t.Fatalf("%s: agent property %+v", tool.Function.Name, a)
+		}
+		if _, ok := props["session"]; !ok {
+			t.Fatalf("%s has no session property", tool.Function.Name)
+		}
+		if req := tool.Function.Parameters["required"].([]string); strings.Join(req, ",") != "task" {
+			t.Fatalf("%s: required %v", tool.Function.Name, req)
+		}
+	}
+	if only := toolSchemas([]AgentInfo{{Name: "general"}}, []string{ToolAsk}); len(only) != 1 || only[0].Function.Name != ToolAsk {
+		t.Fatalf("ask only: %+v", only)
+	}
+}
+
+// ask returns the task's outcome as the tool result, with the session to
+// continue.
+func TestAskToolReturnsTheResult(t *testing.T) {
+	srv := nativetest.New(t)
+	srv.Handle = func(n int, r nativetest.Request) nativetest.Reply {
+		if n == 1 {
+			return nativetest.Reply{ToolCalls: []nativetest.ToolCall{{ID: "c1", Name: "ask", Arguments: `{"task":"how full is the disk?"}`}}}
+		}
+		return nativetest.Reply{Content: "It is fine."}
+	}
+	ft := &fakeTasks{}
+	r, _ := newRunner(t, srv, func(o *Options) {
+		withTools(ft, AgentInfo{Name: "general", Description: "General helper."})(o)
+		o.DelegationTools = []string{ToolAsk}
+	})
+	id, err := r.Start(tasks.WithRunMeta(context.Background(), tasks.RunMeta{RoomID: "!r", BotKey: "eve"}), "s1", "rules for eve", "check the disk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := wait(t, r, id); st.Status != agent.StatusCompleted || st.Output != "It is fine." {
+		t.Fatalf("run %+v", st)
+	}
+	reqs := srv.Requests()
+	if strings.Join(reqs[0].Tools, ",") != "ask" {
+		t.Fatalf("tools %v", reqs[0].Tools)
+	}
+	sys := reqs[0].Messages[0].Content
+	if !strings.Contains(sys, "## Handing work to a helper\n\nWith `ask`") || strings.Contains(sys, "<task-notice>") {
+		t.Fatalf("system message:\n%s", sys)
+	}
+	res := reqs[1].Messages[len(reqs[1].Messages)-1]
+	if res.Content != `{"task_id":"t_2","session":"s_2","status":"completed","result":"the answer","truncated":false}` {
+		t.Fatalf("tool result %s", res.Content)
 	}
 }
 
@@ -319,7 +385,7 @@ func TestToolErrorsAndRoundCap(t *testing.T) {
 		}
 		return reply
 	}
-	r, _ := newRunner(t, srv, withTools(&fakeTasks{}, WorkerInfo{Name: "general"}))
+	r, _ := newRunner(t, srv, withTools(&fakeTasks{}, AgentInfo{Name: "general"}))
 	id, err := r.Start(tasks.WithRunMeta(context.Background(), tasks.RunMeta{RoomID: "!r", BotKey: "eve"}), "s1", "rules for eve", "do it")
 	if err != nil {
 		t.Fatal(err)
@@ -343,8 +409,9 @@ func TestToolErrorsAndRoundCap(t *testing.T) {
 	}
 }
 
-// A bot without workers is a plain chat bot: no tools, no harness block.
-func TestNoWorkersNoTools(t *testing.T) {
+// A bot without delegation targets is a plain chat bot: no tools, no
+// harness block.
+func TestNoTargetsNoTools(t *testing.T) {
 	srv := nativetest.New(t)
 	r, _ := newRunner(t, srv, func(o *Options) { o.Tasks = &fakeTasks{} })
 	finish(t, r, "s1", "hi")

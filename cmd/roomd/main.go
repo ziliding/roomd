@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -133,6 +134,11 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 			return err
 		}
 	}
+	if n, err := store.PruneSessions(ctx, time.Now().Add(-nativeSessionTTL)); err != nil {
+		log.Warn("pruning idle task sessions", "err", err)
+	} else if n > 0 {
+		log.Info("pruned idle task sessions", "sessions", n)
+	}
 	if n, err := store.PruneNative(ctx, time.Now().Add(-nativeSessionTTL)); err != nil {
 		log.Warn("pruning idle native sessions", "err", err)
 	} else if n > 0 {
@@ -224,20 +230,24 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	return nil
 }
 
-// nativeSessionTTL: a native session idle this long is deleted at startup.
+// nativeSessionTTL: a native session or a task session idle this long is
+// deleted at startup, with its history.
 const nativeSessionTTL = 30 * 24 * time.Hour
 
 // newTasks returns the manager of delegated tasks, with one runner per
 // headless agent: a Hermes client, or a native runner with the agent's
-// workspace tools. It exists even with no headless agents, so tasks left
-// running by a removed one still end (lost) with a notice.
+// workspace tools (and ask, when it has it). It exists even with no
+// headless agents, so tasks left running by a removed one still end (lost)
+// with a notice.
 func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) (*tasks.Manager, error) {
-	workers := map[string]tasks.Worker{}
+	d := cfg.Delegation
+	mgr := tasks.New(tasks.Options{Store: store, PollEvery: d.PollEvery,
+		InlineChars: d.ResultInlineChars, MaxChars: d.ResultMaxChars, MaxDepth: d.MaxDepth, Log: log})
 	for _, name := range cfg.HeadlessNames() {
 		a := cfg.Agents[name]
 		w := tasks.Worker{Name: name, Description: a.Description, Instructions: a.Instructions, Timeout: a.Timeout}
 		if a.Backend == config.BackendNative {
-			r, err := newNative(cfg, a, a.Timeout, store, nil, log)
+			r, err := newNative(cfg, a, a.Timeout, store, mgr, log)
 			if err != nil {
 				return nil, err
 			}
@@ -245,11 +255,9 @@ func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) (*t
 		} else {
 			w.Runner = hermes.New(a.Hermes.BaseURL, a.Hermes.Key, a.Hermes.Model)
 		}
-		workers[name] = w
+		mgr.AddWorker(w)
 	}
-	d := cfg.Delegation
-	return tasks.New(tasks.Options{Store: store, Workers: workers, PollEvery: d.PollEvery,
-		InlineChars: d.ResultInlineChars, MaxChars: d.ResultMaxChars, Log: log}), nil
+	return mgr, nil
 }
 
 // newRunner returns the backend that writes a seated agent's replies.
@@ -260,27 +268,31 @@ func newRunner(cfg *config.Config, a *config.Agent, store *transcript.Store, mgr
 	return newNative(cfg, a, cfg.HermesTimeout, store, mgr, log)
 }
 
-// newNative returns a native agent's runner: seated (mgr set, for its
-// delegation tools) or headless (mgr nil). maxTimeout caps a bash call: the
-// agent's own timeout for a headless agent, hermes_timeout for a seated one.
+// newNative returns a native agent's runner, with the delegation tools its
+// config lists (they call mgr). maxTimeout caps a bash call: the agent's
+// own timeout for a headless agent, hermes_timeout for a seated one.
 func newNative(cfg *config.Config, a *config.Agent, maxTimeout time.Duration, store *transcript.Store, mgr *tasks.Manager,
 	log *slog.Logger) (*native.Runner, error) {
 	n := a.Native
 	c := native.NewClient(n.P.BaseURL, n.P.Key, n.Model)
 	c.Temperature, c.MaxTokens = n.Temperature, n.MaxTokens
-	var workers []native.WorkerInfo
-	if a.Has(config.ToolDelegate) {
-		for _, name := range a.DelegatesTo {
-			workers = append(workers, native.WorkerInfo{Name: name, Description: cfg.Agents[name].Description})
+	var delegates []native.AgentInfo
+	for _, name := range a.DelegatesTo {
+		delegates = append(delegates, native.AgentInfo{Name: name, Description: cfg.Agents[name].Description})
+	}
+	var delegation []string
+	for _, t := range a.Tools {
+		if slices.Contains(config.DelegationTools, t) {
+			delegation = append(delegation, t)
 		}
 	}
 	o := native.Options{
 		Client: c, History: store, Persona: n.Prompt, Vision: n.Vision,
 		MaxMessages: n.History.MaxMessages, DropTo: n.History.DropTo, Log: log.With("bot", a.Name),
-		Bot: a.Name, UserName: cfg.UserDisplay, Workers: workers,
+		Bot: a.Name, UserName: cfg.UserDisplay, DelegationTools: delegation, Delegates: delegates,
 		MaxToolRounds: n.MaxToolRounds, MaxOpenTasks: a.MaxOpenTasks, Headless: !a.Seated(),
 	}
-	if mgr != nil {
+	if len(delegation) > 0 {
 		o.Tasks = mgr
 	}
 	if ws := a.WorkspaceTools(); len(ws) > 0 {

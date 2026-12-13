@@ -1,7 +1,8 @@
 # Agents: one kind of bot, with or without a room seat
 
 Status: phases 1 (`internal/agent`, the depguard rules), 2 (one config
-shape) and 3 (headless native agents, `internal/tools`) are done. It builds on
+shape), 3 (headless native agents, `internal/tools`) and 4 (sessions and
+`ask`) are done. It builds on
 `docs/design/native-backend.md` (phases 1 to 4 done) and replaces its
 `workers` block and its v1 non-goal "Replacing Hermes for the workers".
 
@@ -428,7 +429,7 @@ above:
   `bots.<name>.mxid`).
 - The internal names stay until their phases: `tasks.Worker`,
   `native.WorkerInfo`, the `delegate` tool's `worker` and `follow_up_of`
-  properties.
+  properties (renamed in phase 4, except `tasks.Worker`).
 
 **3. Headless native agents.** `internal/tools` with `read`, `write`,
 `edit`, `bash` over `exec`; the headless prompt; `backend: native`
@@ -479,6 +480,54 @@ Done, with these decisions beyond the text above:
 history; a foreign or running session is refused; `ask` returns the
 result as the tool result and leaves no notice; a chain deeper than
 `max_depth` is refused; a cyclic config fails to load.
+
+Done, with these decisions beyond the text above:
+
+- `sessions` has an `n INTEGER PRIMARY KEY AUTOINCREMENT` beside `id`
+  (`UNIQUE`), as `tasks` has, so a pruned session's number is never
+  reused and an old id in a model's context cannot reach a newer session.
+- `tasks` also renames `worker` to `agent` and gains `depth` (the working
+  agent's place in the chain), so a task span followed again after a
+  restart still records `roomd.depth`. The `bot` column keeps its name and
+  holds the caller, which may be a headless agent.
+- The migration runs once, in one transaction, when `tasks` still has
+  `worker_sid`: each distinct `worker_sid` becomes a session of that
+  task's bot and worker, numbered in the order of its first task, with
+  `worker_sid` kept as `backend_sid` (so a continued session still reaches
+  its native history or Hermes session), `created_at` and `used_at` from
+  its first and last task. Every task keeps its id, status, result, run
+  and notice state, with mode `delegate` and depth 2.
+- The running-session check is inside `CreateTask`'s transaction, so two
+  concurrent calls on one session cannot both start.
+- The Manager puts a `RunMeta` on every run it starts, with the working
+  agent as `BotKey` and the chain's room and request, and the depth
+  (`tasks.WithDepth`). A headless agent's `ask` tasks are filed under it,
+  in the chain's room, and its target's input line reads "Requested by
+  the agent <name>, working on a task for <first agent>."
+- `delegate` and `ask` share one request shape; `agent` is never
+  required in the schema (it may be left out with `session`), and leaving
+  it out with several targets and no session is refused in the tool
+  result.
+- An `ask` polls its task at `poll_every`, like a delegated task, so it
+  returns up to one poll interval after the task ends. The caller's
+  deadline reaches it as cancellation: the room stops a seated run at
+  `hermes_timeout`, the Manager stops a headless run at its `timeout`,
+  and either ends the run's context. A cancelled ask task returns status
+  `cancelled` to the waiting call.
+- After a restart, an `ask` task still running is stopped (best effort)
+  and ends `lost` with no notice.
+- `max_open_tasks` counts tasks from both tools, per caller.
+- The seated harness block has a `delegate` part and an `ask` part, each
+  present when the agent has that tool. The headless task block is
+  unchanged except that it says the requester's answer arrives as the
+  next task in the same conversation. A `<task-notice>` names its task's
+  session, so the model can continue it.
+- Sessions unused for 30 days are pruned at startup beside the native
+  histories (`PruneSessions`), with the native history kept under their
+  `backend_sid`, unless a task of the session is still running.
+- The internal name `tasks.Worker` stays for an agent tasks run on; the
+  tool properties, `transcript.Task.Agent`, `native.AgentInfo` and
+  `ResultView.Agent` use "agent".
 
 **5. Responses API and ChatGPT sign-in.** The second client, token
 refresh, `fallback`. Tests against a fake Responses server and a fake

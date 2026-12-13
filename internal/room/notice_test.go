@@ -57,7 +57,7 @@ func (f *fakeTasks) deliveredIDs() string {
 }
 
 var adaTask = transcript.Task{ID: "t_1", RoomID: roomID, Bot: "ada", Status: transcript.TaskCompleted, ReplyTo: "$ask",
-	Request: "check the server", RequestFrom: "Alex", Worker: "general", Task: "check the server", Result: "it is up"}
+	Request: "check the server", RequestFrom: "Alex", Agent: "general", SessionID: "s_1", Task: "check the server", Result: "it is up"}
 
 // endTask records an ended task and announces it, as the tasks manager does.
 func (h *harness) endTask(ft *fakeTasks, t transcript.Task) {
@@ -83,7 +83,7 @@ func TestNoticeTurnRepliesToTheRequest(t *testing.T) {
 	}
 	raw := h.calls[0].raw
 	for _, want := range []string{
-		"Notices from the chat system (not messages from anyone in the chat):\n\n<task-notice id=\"t_1\" status=\"completed\" source=\"chat system\">",
+		"Notices from the chat system (not messages from anyone in the chat):\n\n<task-notice id=\"t_1\" session=\"s_1\" status=\"completed\" source=\"chat system\">",
 		"<result>it is up</result>", noticeInstruction("Alex"),
 	} {
 		if !strings.Contains(raw, want) {
@@ -162,7 +162,7 @@ func TestFailedRunLeavesTheNoticePending(t *testing.T) {
 
 // Running tasks show in the status: the bot's own, and the others'.
 func TestRunningTasksInTheStatus(t *testing.T) {
-	ft := &fakeTasks{running: []transcript.Task{{ID: "t_2", RoomID: roomID, Bot: "ada", Worker: "general",
+	ft := &fakeTasks{running: []transcript.Task{{ID: "t_2", RoomID: roomID, Bot: "ada", Agent: "general",
 		RequestFrom: "Alex", Task: "restart the <image> server", Status: transcript.TaskRunning}}}
 	h := newHarnessWith(t, harnessOpts{maxTurns: 1, tasks: ft}, func(bot string, n int) string { return "hi from " + bot })
 	h.runOne("Ada, hi")

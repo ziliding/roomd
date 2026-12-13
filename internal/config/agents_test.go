@@ -65,6 +65,27 @@ func TestAgentsShape(t *testing.T) {
 	}
 }
 
+// ask is allowed on a seated agent, alone or beside delegate, and on a
+// headless native agent, which may then ask other headless agents.
+func TestAgentsAcceptAsk(t *testing.T) {
+	yaml := strings.Replace(agentsBase, "    tools: [delegate, get_delegate_result, cancel_delegate]\n",
+		"    tools: [delegate, ask, get_delegate_result, cancel_delegate]\n", 1)
+	yaml = strings.Replace(yaml, "    backend: hermes\n    hermes: {base_url: \"http://127.0.0.1:8642/p/worker\", key_env: K_WORKER}\n",
+		"    backend: native\n    native: {provider: main, model: m, prompt_file: p.md}\n    tools: [ask, read]\n    exec: [env]\n    delegates_to: [lookup]\n", 1)
+	yaml += `  lookup:
+    description: Looks up one fact.
+    hermes: {base_url: "http://127.0.0.1:8642/p/lookup", key_env: K_WORKER}
+    instructions_file: rules/worker.md
+`
+	c, err := Parse([]byte(yaml), env(agentsEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen := c.Agents["general"]; !gen.Has(ToolAsk) || gen.MaxOpenTasks != DefaultMaxOpenTasks || !slices.Equal(gen.DelegatesTo, []string{"lookup"}) {
+		t.Fatalf("general %+v", gen)
+	}
+}
+
 // Each validation rule of docs/design/agents.md, and each feature of a
 // later phase, has a config that fails with an error naming it.
 func TestAgentsRejects(t *testing.T) {
@@ -136,7 +157,8 @@ func TestAgentsRejects(t *testing.T) {
 		// later phases
 		{"headless native workspace tool without exec", r(genHermes, "    backend: native\n    native: {provider: main, model: m, prompt_file: p.md}\n    tools: [read, bash]\n"),
 			"agents.general.tools: read, bash need exec"},
-		{"ask", r(eveTools, "    tools: [ask]\n"), "agents.eve.tools: ask arrives in phase 4"},
+		{"ask cycle", r(genHermes, "    backend: native\n    native: {provider: main, model: m, prompt_file: p.md}\n    tools: [ask]\n    delegates_to: [general]\n"),
+			"delegates_to forms a cycle: general → general"},
 		{"responses api", r("  main: {", "  main: {api: responses, "), "providers.main: api: responses arrives in phase 5"},
 		{"chatgpt auth", r("  main: {base_url: \"https://api.example.com/v1\", key_env: K_MAIN}", "  main: {api: responses, auth: chatgpt, token_file: t.json}"),
 			"providers.main: auth: chatgpt arrives in phase 5"},

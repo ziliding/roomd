@@ -252,15 +252,38 @@ with tools and skills and no persona (`backend: hermes`), or a headless
 native agent that roomd runs itself (see
 [Headless native agents](#headless-native-agents)):
 
-- `delegate` starts a task and returns its id at once; the bot answers and
-  the room goes on while the worker runs. The worker gets the task text and
-  one line naming who asked, nothing else from the chat, and the worker's
-  `instructions_file` as its rules (`deploy/rules/worker.md` is a starting
-  point). With several workers the bot chooses one by its `description`.
+- `delegate` starts a task and returns `{"task_id", "session", "status"}`
+  at once; the bot answers and the room goes on while the worker runs. The
+  worker gets the task text and one line naming who asked, nothing else
+  from the chat, and the worker's `instructions_file` as its rules
+  (`deploy/rules/worker.md` is a starting point). With several workers the
+  bot chooses one with the tool's `agent` property, by each worker's
+  `description`; with one, the property is left out of the tool.
+- `ask` (listed in `tools` beside or instead of `delegate`) hands work to a
+  worker and waits for it: the tool result is `{"task_id", "session",
+  "status", "result", "truncated"}`, the report cut to
+  `delegation.result_max_chars`, and no notice follows. The wait ends at the
+  worker's `timeout` or when the asking run is stopped, whichever comes
+  first; the worker's run is then stopped and the task fails as timed out.
+  A bot that calls `ask` keeps its turn open for the whole wait: a wait
+  longer than the room's `background_after` hands the turn to the
+  background like any long turn (native runs take no steering), and
+  `hermes_timeout` still ends it.
 - `get_delegate_result` reads a task's status and full report;
-  `cancel_delegate` stops a running task.
-- When a task ends, its notice (`<task-notice>`, with the request, the task
-  and the worker's report, cut to `delegation.result_inline_chars`) goes into
+  `cancel_delegate` stops a running task. Both cover tasks from `delegate`
+  and `ask`.
+- **Sessions.** Every task runs in a session: one conversation between the
+  agent that asked and the worker, with an id like `s_4`. A call without
+  `session` opens a new one; a call with `session` runs the task in it, and
+  the worker keeps the earlier tasks' context (a native worker's history,
+  a Hermes worker's session). A session belongs to the agent that opened
+  it: naming another agent's session, a session whose task is still
+  running, or an `agent` other than the session's is refused in the tool
+  result. Sessions unused for 30 days are deleted at startup, with their
+  history.
+- When a delegated task ends, its notice (`<task-notice>`, naming the task's
+  session, with the request, the task and the worker's report, cut to
+  `delegation.result_inline_chars`) goes into
   the bot's next turn, under its own heading after the chat messages. If no
   turn of that bot carried it by the time the room is free, the bot gets a
   turn of its own to report, posted as a reply to the message that asked.
@@ -268,15 +291,22 @@ native agent that roomd runs itself (see
   offers the notice again; a cancelled task has none.
 - A worker that needs a decision ends its report with
   `NEEDS_INPUT: <question>`; the bot asks the user and passes the answer on
-  with `delegate(follow_up_of: <task id>)`, which continues in the same
-  worker session.
+  with `delegate(session: <the task's session>)`, which continues in the
+  same worker session.
+- **Chains.** A headless native agent with `ask` can hand part of its task
+  to the headless agents in its own `delegates_to`; their tasks are filed
+  under it, not under the bot. `delegation.max_depth` (default 3) is the
+  most agents in one chain, the first included: a `delegate` or `ask` whose
+  worker would be deeper is refused in the tool result. `delegates_to` may
+  not form a cycle (checked at startup).
 - Every bot sees the tasks running in its room in its status, so it doesn't
   delegate a task twice or take on another bot's.
 - Tasks live in `state_db`. After a restart roomd polls the running ones
   again; a task whose run the worker no longer knows, or whose worker was
   removed from the config, ends as `lost`, with a notice. A headless native
   agent's run lives in roomd's process, so its running tasks always end
-  `lost` after a restart.
+  `lost` after a restart. A task from `ask` that was running ends `lost`
+  without a notice: the run that waited for it ended with roomd.
 
 #### Headless native agents
 
@@ -314,8 +344,8 @@ pi's:
   a headless agent). A run that reaches the limit with text completes with
   a note that the report is unfinished.
 - The session history is kept in `state_db` under the task's session, so a
-  follow-up (`follow_up_of`) continues with the earlier task, tool calls and
-  report in context. It is cut like a seated session's history
+  task that names that `session` continues with the earlier task, tool
+  calls and report in context. It is cut like a seated session's history
   (`native.history`), always keeping the newest task whole.
 - A seated native agent may list workspace tools too. Their output then
   enters its own context, which is how a persona drowns in tool output;
@@ -449,7 +479,8 @@ roomd.turn            one bot turn: room, bot, trigger (user, bot, check-in, not
 │  └─ tool            one tool call: name, arguments, result
 └─ hermes.run         a Hermes bot's run: profile, run id, output
 
-task                  a delegated task: its own root span, linked to the delegate tool span;
+task                  a delegated task: its own root span, linked to the delegate tool span
+│                     (a task from ask: a child of the ask tool span); session, depth
 ├─ worker.poll        events: one per run status seen
 ├─ hermes.run         a Hermes worker's run (its tool calls stay in Hermes; join them by session.id)
 └─ native.run         a headless native agent's run
@@ -459,12 +490,18 @@ task                  a delegated task: its own root span, linked to the delegat
 
 - **Spans hold conversations.** Inputs and outputs are the full text the
   bots and workers saw and wrote; images appear as one-line notes.
-- **A task outlives its turn,** so it is a root span with a link, not a
-  child. Phoenix drops span links, so the task span also carries the
-  delegate tool span's ids as `roomd.delegate.trace_id` and
+- **A delegated task outlives its turn,** so it is a root span with a
+  link, not a child. Phoenix drops span links, so the task span also
+  carries the delegate tool span's ids as `roomd.delegate.trace_id` and
   `roomd.delegate.span_id`; filter Phoenix on the trace id to find the turn
   that started a task. After a restart, a task that is still running gets a
   new `task` span with `roomd.resumed` set and neither.
+- **A task from `ask` is waited for,** so its span is a child of the `ask`
+  tool span, inside the caller's trace; a chain of asks nests task spans.
+- Every `task` span records `roomd.session_id` (the session, `s_<n>`),
+  `session.id` (the id the worker keeps its history under), `roomd.mode`
+  (`delegate` or `ask`) and `roomd.depth` (the worker's place in the chain;
+  the bot is 1).
 - **Unfinished spans:** when roomd stops, a turn whose run is in flight
   ends with an error status, and a running task's span ends with
   `roomd.task_status` = `running`. A Hermes run that roomd never polls to
@@ -573,28 +610,30 @@ deploy/roomd.service        systemd user unit
     refused until phase 5.
   - `tools`: the roomd tools a native agent gets. `delegate`,
     `get_delegate_result` and `cancel_delegate`, listed together, on a
-    seated agent; the workspace tools `read`, `write`, `edit` and `bash` on
-    any native agent. Leave `tools` out for a bot that only chats. `ask` is
-    refused until phase 4. A hermes agent has no `tools`: Hermes runs its
-    own.
+    seated agent; `ask` on any native agent, seated or headless (with
+    `get_delegate_result` and `cancel_delegate` optional beside it); the
+    workspace tools `read`, `write`, `edit` and `bash` on any native agent.
+    Leave `tools` out for a bot that only chats. A hermes agent has no
+    `tools`: Hermes runs its own.
   - `exec`, `workdir`, `output_max_chars` with any workspace tool: the argv
     prefix every tool call runs through (required), the absolute path each
     call starts in (optional), and the most characters of output a tool
     result carries (default 16000, at least 1000). See
     [Headless native agents](#headless-native-agents).
-  - `delegates_to`: the agents `delegate` may name, required exactly when
-    the agent has `delegate`. Each one is a headless agent, Hermes or
-    native. The `delegates_to` edges may not form a cycle.
-  - `max_open_tasks`: running tasks per bot, all targets together (default
-    3 with `delegate`).
+  - `delegates_to`: the agents `delegate` and `ask` may name, required
+    exactly when the agent has one of them. Each one is a headless agent,
+    Hermes or native. The `delegates_to` edges may not form a cycle.
+  - `max_open_tasks`: running tasks per agent, from `delegate` and `ask`,
+    all targets together (default 3 with `delegate` or `ask`).
   - `instructions_file` and `timeout` for a headless agent: the file sent
     as each task's instructions (required), and the most a task's run may
     take (default 30m; then it is stopped and the task fails).
 - **`delegation`:** `poll_every` (default 5s), `result_inline_chars` (the
   most report text a notice carries, default 4000), `result_max_chars` (the
-  most `get_delegate_result` returns, default 8000), `max_depth` (the most
-  agents in one chain of delegate and ask calls, the first included;
-  default 3, at least 2).
+  most `get_delegate_result` and `ask` return, default 8000), `max_depth`
+  (the most agents in one chain of delegate and ask calls, the first
+  included; a call past it is refused in the tool result; default 3, at
+  least 2).
 - **`router`:** `enabled`, `provider` (a provider with `api: chat`),
   `model`, `timeout`, `window`, `json_mode`, `log_file`.
 - **`tracing`:** `enabled`, `endpoint` (the collector's base URL; roomd
@@ -855,7 +894,7 @@ cmd/roomd             wiring, config load, sync loops, signals
 cmd/routereval        replays labelled router calls against candidate models (evals/)
 internal/config       YAML → validated config; secrets from env
 internal/matrixio     per-bot senders, media download, per-bot /sync loops, encryption devices
-internal/transcript   SQLite: messages, cursors, generations, steered messages, retain cursors, native history, tasks
+internal/transcript   SQLite: messages, cursors, generations, steered messages, retain cursors, native history, sessions, tasks
 internal/roster       who is who; addressee and pill detection
 internal/contextbuild delta → <msg from="Name"> elements, mention rewriting
 internal/silence      silence-marker detection
@@ -868,7 +907,7 @@ internal/agent        the backend contract: Run, Reply, Image, Backend, the erro
 internal/hermes       backend hermes: Runs API client (start, poll, steer, stop); hermestest is a fake server
 internal/native       backend native: model client, system message, session history, the tool loop; nativetest is a fake endpoint
 internal/tools        workspace tools (read, write, edit, bash), each call run through an exec prefix
-internal/tasks        delegated tasks: worker runs, polling, recovery after a restart, notices
+internal/tasks        delegated tasks: sessions, delegate and ask, worker runs, polling, recovery after a restart, notices
 internal/hindsight    Hindsight HTTP client (recall, retain, banks)
 internal/memory       recall block and once-per-conversation retain
 internal/room         the orchestrator: one worker per room, the turn chain, background runs, check-ins

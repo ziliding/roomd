@@ -135,7 +135,7 @@ func (o *Orchestrator) taskStatus(ctx context.Context, w *worker, self string) s
 	for _, t := range o.tasks.Running(ctx, w.id) {
 		what := quote(t.Task)
 		if t.Bot == self {
-			line := "You have a task running: " + t.ID + " (" + t.Worker + ")"
+			line := "You have a task running: " + t.ID + " (" + t.Agent + ")"
 			if t.RequestFrom != "" {
 				line += ", for " + t.RequestFrom
 			}

@@ -177,8 +177,8 @@ type Delegation struct {
 	ResultInlineChars int `yaml:"result_inline_chars"`
 	ResultMaxChars    int `yaml:"result_max_chars"`
 	// MaxDepth is the most agents in one chain of delegate and ask calls,
-	// the first included. Today a chain is at most 2 deep (a seated agent
-	// and a headless Hermes agent); longer chains come with ask (phase 4).
+	// the first included: a call whose agent would be deeper is refused in
+	// the tool result.
 	MaxDepth int `yaml:"max_depth"`
 }
 
@@ -198,6 +198,9 @@ var (
 	knownTools     = []string{ToolDelegate, ToolGetResult, ToolCancel, ToolAsk, ToolRead, ToolWrite, ToolEdit, ToolBash}
 	workspaceTools = []string{ToolRead, ToolWrite, ToolEdit, ToolBash}
 	delegationSet  = []string{ToolDelegate, ToolGetResult, ToolCancel}
+	// DelegationTools are the tools that hand work to other agents or
+	// follow it.
+	DelegationTools = []string{ToolDelegate, ToolAsk, ToolGetResult, ToolCancel}
 )
 
 // laterPhase is the error for a feature the design adds in a later phase.
@@ -543,9 +546,6 @@ func (c *Config) validateTools(where string, a *Agent, fail func(string, ...any)
 	}
 	if a.Has(ToolDelegate) && a.Seated() && (!a.Has(ToolGetResult) || !a.Has(ToolCancel)) {
 		fail("%s.tools: a seated agent with delegate also lists %s and %s (roomd offers the three together)", where, ToolGetResult, ToolCancel)
-	}
-	if a.Has(ToolAsk) {
-		fail("%s", laterPhase(where+".tools", "ask", 4))
 	}
 	if ws := a.WorkspaceTools(); len(ws) > 0 {
 		if len(a.Exec) == 0 {

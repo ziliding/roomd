@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ziliding/hermes-roomd/internal/agent"
 	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/hermes/hermestest"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
@@ -110,7 +111,7 @@ func completeWith(out string) func(s *hermestest.Server, r hermestest.Run) {
 func TestDelegateRunsTheWorkerAndAnnouncesTheEnd(t *testing.T) {
 	f := newFixture(t, nil, completeWith("Restarted it; it answers again."))
 	task := f.delegate(t, DelegateRequest{Task: "Check why the image server is down and restart it."})
-	if task.ID != "t_1" || task.Status != transcript.TaskRunning || task.Worker != "general" || task.RunID == "" {
+	if task.ID != "t_1" || task.Status != transcript.TaskRunning || task.Agent != "general" || task.SessionID != "s_1" || task.Mode != transcript.ModeDelegate || task.Depth != 2 || task.RunID == "" {
 		t.Fatalf("delegated %+v", task)
 	}
 	got := f.waitEnd(t, task.ID)
@@ -118,8 +119,12 @@ func TestDelegateRunsTheWorkerAndAnnouncesTheEnd(t *testing.T) {
 		t.Fatalf("ended %+v", got)
 	}
 	run := f.srv.Runs()[0]
-	if run.Profile != "general" || run.Instructions != "rules for general" || run.SessionID != got.WorkerSID ||
-		!strings.HasPrefix(run.SessionID, "task-t_1-") {
+	sess, err := f.store.GetSession(context.Background(), got.SessionID)
+	if err != nil || sess.Caller != "eve" || sess.Agent != "general" {
+		t.Fatalf("session %+v, %v", sess, err)
+	}
+	if run.Profile != "general" || run.Instructions != "rules for general" || run.SessionID != sess.BackendSID ||
+		!strings.HasPrefix(run.SessionID, "s_1-") {
 		t.Fatalf("worker run %+v", run)
 	}
 	if want := "Check why the image server is down and restart it.\n\nRequested by Alex in a chat with Eve."; run.Input != want {
@@ -137,7 +142,7 @@ func TestDelegateRunsTheWorkerAndAnnouncesTheEnd(t *testing.T) {
 	}
 }
 
-func TestNeedsInputAndFollowUpReuseTheWorkerSession(t *testing.T) {
+func TestNeedsInputAndAContinuedSessionReuseTheAgentSession(t *testing.T) {
 	f := newFixture(t, nil, func(s *hermestest.Server, r hermestest.Run) {
 		if strings.HasPrefix(r.Input, "Only main") {
 			s.Finish(r.ID, "completed", "Done on main.", true)
@@ -145,13 +150,13 @@ func TestNeedsInputAndFollowUpReuseTheWorkerSession(t *testing.T) {
 		}
 		s.Finish(r.ID, "completed", "Found two branches.\nNEEDS_INPUT: Which branch, main or dev?", true)
 	})
-	first := f.waitEnd(t, f.delegate(t, DelegateRequest{Task: "Deploy the bot.", Allowed: []string{"general", "coder"}, Worker: "coder"}).ID)
+	first := f.waitEnd(t, f.delegate(t, DelegateRequest{Task: "Deploy the bot.", Allowed: []string{"general", "coder"}, Agent: "coder"}).ID)
 	if first.Status != transcript.TaskNeedsInput || first.Result != "Found two branches.\n\nQuestion: Which branch, main or dev?" {
 		t.Fatalf("first %+v", first)
 	}
-	// worker omitted: the follow-up goes to the parent's worker and session.
-	second := f.delegate(t, DelegateRequest{Task: "Only main.", FollowUpOf: first.ID, Allowed: []string{"general", "coder"}})
-	if second.Worker != "coder" || second.WorkerSID != first.WorkerSID || second.FollowUpOf != first.ID {
+	// agent omitted: the task goes to the session's agent.
+	second := f.delegate(t, DelegateRequest{Task: "Only main.", Session: first.SessionID, Allowed: []string{"general", "coder"}})
+	if second.Agent != "coder" || second.SessionID != first.SessionID {
 		t.Fatalf("follow-up %+v", second)
 	}
 	f.waitEnd(t, second.ID)
@@ -159,10 +164,10 @@ func TestNeedsInputAndFollowUpReuseTheWorkerSession(t *testing.T) {
 	if runs[1].Profile != "coder" || runs[1].SessionID != runs[0].SessionID {
 		t.Fatalf("follow-up run %+v, first %+v", runs[1], runs[0])
 	}
-	_, err := f.m.Delegate(context.Background(), meta, DelegateRequest{Task: "x", FollowUpOf: first.ID, Worker: "general", Allowed: []string{"general", "coder"}})
+	_, err := f.m.Delegate(context.Background(), meta, DelegateRequest{Task: "x", Session: first.SessionID, Agent: "general", Allowed: []string{"general", "coder"}})
 	var te *ToolError
-	if !errors.As(err, &te) || !strings.Contains(te.Msg, "same worker") {
-		t.Fatalf("follow-up naming another worker: %v", err)
+	if !errors.As(err, &te) || !strings.Contains(te.Msg, "is with coder") {
+		t.Fatalf("a session continued with another agent: %v", err)
 	}
 }
 
@@ -178,15 +183,16 @@ func TestRefusals(t *testing.T) {
 		}
 	}
 	refused(DelegateRequest{Task: " ", Allowed: []string{"general"}}, meta, "empty")
-	refused(DelegateRequest{Task: "x", Allowed: []string{"general", "coder"}}, meta, "which worker")
-	refused(DelegateRequest{Task: "x", Worker: "coder", Allowed: []string{"general"}}, meta, `no worker "coder"`)
+	refused(DelegateRequest{Task: "x", Allowed: []string{"general", "coder"}}, meta, "which agent")
+	refused(DelegateRequest{Task: "x", Agent: "coder", Allowed: []string{"general"}}, meta, `no agent "coder"`)
+	refused(DelegateRequest{Task: "x", Session: "s_99", Allowed: []string{"general"}}, meta, `no session "s_99"`)
 	running := f.delegate(t, DelegateRequest{Task: "slow", MaxOpen: 2})
 	f.delegate(t, DelegateRequest{Task: "slow too", MaxOpen: 2})
 	refused(DelegateRequest{Task: "third", Allowed: []string{"general"}, MaxOpen: 2}, meta, "2 tasks are already running")
-	refused(DelegateRequest{Task: "x", FollowUpOf: running.ID, Allowed: []string{"general"}}, meta, "still running")
+	refused(DelegateRequest{Task: "x", Session: running.SessionID, Allowed: []string{"general"}}, meta, "still running")
 	other := meta
 	other.BotKey = "ada"
-	refused(DelegateRequest{Task: "x", FollowUpOf: running.ID, Allowed: []string{"general"}}, other, "no task")
+	refused(DelegateRequest{Task: "x", Session: running.SessionID, Allowed: []string{"general"}}, other, "no session")
 	if _, err := f.m.Result(ctx, "ada", running.ID); err == nil {
 		t.Fatal("another bot read eve's task")
 	}
@@ -227,7 +233,7 @@ func TestFailedAndTimedOutTasks(t *testing.T) {
 	if failed.Status != transcript.TaskFailed || failed.Result != "disk full" {
 		t.Fatalf("failed %+v", failed)
 	}
-	f.m.o.Workers["general"] = Worker{Name: "general", Timeout: 20 * time.Millisecond, Runner: f.m.o.Workers["general"].Runner}
+	f.m.AddWorker(Worker{Name: "general", Timeout: 20 * time.Millisecond, Runner: f.m.o.Workers["general"].Runner})
 	slow := f.delegate(t, DelegateRequest{Task: "hang"})
 	got := f.waitEnd(t, slow.ID)
 	if got.Status != transcript.TaskFailed || !strings.Contains(got.Result, "timed out") || !f.srv.Get(slow.RunID).Stopped {
@@ -236,8 +242,9 @@ func TestFailedAndTimedOutTasks(t *testing.T) {
 }
 
 // After a restart, a running task whose run the worker no longer knows
-// becomes lost with a notice; one on a removed worker too; and a notice
-// that never reached its bot is announced again.
+// becomes lost with a notice; one on a removed agent too; an ask task
+// becomes lost without one; and a notice that never reached its caller is
+// announced again.
 func TestRestartRecovers(t *testing.T) {
 	store, err := transcript.Open(context.Background(), ":memory:")
 	if err != nil {
@@ -245,8 +252,13 @@ func TestRestartRecovers(t *testing.T) {
 	}
 	defer store.Close()
 	ctx := context.Background()
-	mk := func(worker, runID string) transcript.Task {
-		task, err := store.CreateTask(ctx, transcript.Task{RoomID: meta.RoomID, Bot: "eve", Worker: worker, Task: "x", WorkerSID: "task-{id}"})
+	mk := func(worker, runID string, mode ...string) transcript.Task {
+		sess, err := store.CreateSession(ctx, "eve", worker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := store.CreateTask(ctx, transcript.Task{RoomID: meta.RoomID, Bot: "eve", Agent: worker, Task: "x", SessionID: sess.ID,
+			Mode: strings.Join(mode, "")})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -261,6 +273,7 @@ func TestRestartRecovers(t *testing.T) {
 	if _, err := store.EndTask(ctx, done.ID, transcript.TaskCompleted, "ok", false); err != nil {
 		t.Fatal(err)
 	}
+	asked := mk("general", "run_3", transcript.ModeAsk)
 
 	f := newFixture(t, store, nil)
 	if got := f.waitEnd(t, vanished.ID); got.Status != transcript.TaskLost {
@@ -269,11 +282,17 @@ func TestRestartRecovers(t *testing.T) {
 	if got, _ := store.GetTask(ctx, removed.ID); got.Status != transcript.TaskLost || !strings.Contains(got.Result, "painter") {
 		t.Fatalf("removed worker: %+v", got)
 	}
+	if got, _ := store.GetTask(ctx, asked.ID); got.Status != transcript.TaskLost || got.NoticedAt.IsZero() {
+		t.Fatalf("ask task after a restart: %+v", got)
+	}
 	ids := strings.Join(f.endedIDs(), " ")
 	for _, want := range []string{"t_1:lost", "t_2:lost", "t_3:completed"} {
 		if !strings.Contains(ids, want) {
 			t.Fatalf("announced %s, want %s among them", ids, want)
 		}
+	}
+	if strings.Contains(ids, asked.ID+":") {
+		t.Fatalf("announced %s, with the ask task %s", ids, asked.ID)
 	}
 }
 
@@ -295,3 +314,141 @@ func TestNoticeIsInertAndTruncated(t *testing.T) {
 		t.Fatalf("result %+v, %v", v, err)
 	}
 }
+
+func TestAskReturnsTheResultAndLeavesNoNotice(t *testing.T) {
+	f := newFixture(t, nil, completeWith("Two files: a.txt and b.txt, and a long tail of more text."))
+	res, err := f.m.Ask(context.Background(), meta, DelegateRequest{Task: "List the files.", Allowed: []string{"general"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TaskID != "t_1" || res.Session != "s_1" || res.Status != transcript.TaskCompleted || !res.Truncated ||
+		res.Result != "Two files: a.txt and b.txt, and a long t…" {
+		t.Fatalf("ask %+v", res)
+	}
+	got, _ := f.store.GetTask(context.Background(), res.TaskID)
+	if got.Mode != transcript.ModeAsk || got.NoticedAt.IsZero() {
+		t.Fatalf("task %+v: want mode ask, needing no notice", got)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if ids := f.endedIDs(); len(ids) != 0 {
+		t.Fatalf("announced %v", ids)
+	}
+	if _, pending := f.m.Notices(context.Background(), meta.RoomID, "eve"); len(pending) != 0 {
+		t.Fatalf("an ask left a notice: %v", pending)
+	}
+	// get_delegate_result covers ask tasks, and ask continues a session.
+	if v, err := f.m.Result(context.Background(), "eve", res.TaskID); err != nil || v.Session != "s_1" {
+		t.Fatalf("result %+v, %v", v, err)
+	}
+	again, err := f.m.Ask(context.Background(), meta, DelegateRequest{Task: "And now?", Session: res.Session, Allowed: []string{"general"}})
+	if err != nil || again.Session != res.Session {
+		t.Fatalf("continued ask %+v, %v", again, err)
+	}
+	runs := f.srv.Runs()
+	if runs[0].SessionID != runs[1].SessionID {
+		t.Fatalf("sessions %q and %q, want one", runs[0].SessionID, runs[1].SessionID)
+	}
+}
+
+func TestAskTimeoutStopsTheAgent(t *testing.T) {
+	f := newFixture(t, nil, nil) // runs never end
+	f.m.AddWorker(Worker{Name: "general", Timeout: 30 * time.Millisecond, Runner: f.m.o.Workers["general"].Runner})
+	res, err := f.m.Ask(context.Background(), meta, DelegateRequest{Task: "hang", Allowed: []string{"general"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := f.store.GetTask(context.Background(), res.TaskID)
+	if res.Status != transcript.TaskFailed || !strings.Contains(res.Result, "timed out") || !f.srv.Get(got.RunID).Stopped {
+		t.Fatalf("ask %+v, run %+v", res, f.srv.Get(got.RunID))
+	}
+
+	// The caller's own deadline ends the wait too.
+	f.m.AddWorker(Worker{Name: "general", Timeout: time.Minute, Runner: f.m.o.Workers["general"].Runner})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	res, err = f.m.Ask(ctx, meta, DelegateRequest{Task: "hang too", Allowed: []string{"general"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ = f.store.GetTask(context.Background(), res.TaskID)
+	if res.Status != transcript.TaskFailed || !strings.Contains(res.Result, "timed out") || !f.srv.Get(got.RunID).Stopped {
+		t.Fatalf("ask past the caller's deadline %+v, run %+v", res, f.srv.Get(got.RunID))
+	}
+	if ids := f.endedIDs(); len(ids) != 0 {
+		t.Fatalf("announced %v", ids)
+	}
+}
+
+func TestCancelEndsAWaitingAsk(t *testing.T) {
+	f := newFixture(t, nil, nil)
+	done := make(chan AskResult, 1)
+	go func() {
+		res, _ := f.m.Ask(context.Background(), meta, DelegateRequest{Task: "hang", Allowed: []string{"general"}})
+		done <- res
+	}()
+	var running []transcript.Task
+	for deadline := time.Now().Add(5 * time.Second); len(running) == 0 || running[0].RunID == ""; {
+		if time.Now().After(deadline) {
+			t.Fatal("the ask did not start")
+		}
+		running, _ = f.store.RunningTasks(context.Background(), "")
+		time.Sleep(2 * time.Millisecond)
+	}
+	if err := f.m.Cancel(context.Background(), "eve", running[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case res := <-done:
+		if res.Status != transcript.TaskCancelled {
+			t.Fatalf("ask %+v", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ask kept waiting after its task was cancelled")
+	}
+}
+
+func TestAChainDeeperThanMaxDepthIsRefused(t *testing.T) {
+	f := newFixture(t, nil, completeWith("ok"))
+	f.m.o.MaxDepth = 3
+	req := DelegateRequest{Task: "x", Allowed: []string{"general"}}
+	if _, err := f.m.Ask(WithDepth(context.Background(), 2), meta, req); err != nil {
+		t.Fatalf("depth 3 of 3: %v", err)
+	}
+	var te *ToolError
+	if _, err := f.m.Ask(WithDepth(context.Background(), 3), meta, req); !errors.As(err, &te) || !strings.Contains(te.Msg, "max_depth") {
+		t.Fatalf("ask at depth 4 of 3: %v", err)
+	}
+	if _, err := f.m.Delegate(WithDepth(context.Background(), 3), meta, req); !errors.As(err, &te) || !strings.Contains(te.Msg, "max_depth") {
+		t.Fatalf("delegate at depth 4 of 3: %v", err)
+	}
+}
+
+// A run started for a task carries the working agent as its caller and
+// the next depth, so the agent's own calls are filed under it.
+func TestTheAgentRunCarriesItsMetaAndDepth(t *testing.T) {
+	rec := &recordingRunner{}
+	f := newFixture(t, nil, nil)
+	f.m.AddWorker(Worker{Name: "general", Timeout: time.Minute, Runner: rec})
+	if _, err := f.m.Delegate(WithDepth(context.Background(), 1), meta, DelegateRequest{Task: "x", Allowed: []string{"general"}}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := MetaFrom(rec.ctx)
+	if !ok || got.BotKey != "general" || got.Origin != "Eve" || got.RoomID != meta.RoomID || DepthFrom(rec.ctx) != 2 {
+		t.Fatalf("run meta %+v, depth %d", got, DepthFrom(rec.ctx))
+	}
+	if want := "Requested by the agent general, working on a task for Eve."; requestedBy(got) != want {
+		t.Fatalf("requested by %q, want %q", requestedBy(got), want)
+	}
+}
+
+type recordingRunner struct{ ctx context.Context }
+
+func (r *recordingRunner) Start(ctx context.Context, _, _, _ string, _ ...agent.Image) (string, error) {
+	r.ctx = ctx
+	return "run_1", nil
+}
+func (r *recordingRunner) Status(context.Context, string) (agent.Run, error) {
+	return agent.Run{ID: "run_1", Status: "running"}, nil
+}
+func (r *recordingRunner) Stop(context.Context, string) error              { return nil }
+func (r *recordingRunner) ResolveUnknown(context.Context, agent.Run) error { return nil }

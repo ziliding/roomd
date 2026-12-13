@@ -24,7 +24,7 @@ func TestRunSpans(t *testing.T) {
 		}
 		return nativetest.Reply{Content: "On it.", PromptTokens: 130, CompletionTokens: 3}
 	}
-	r, _ := newRunner(t, srv, withTools(&fakeTasks{}, WorkerInfo{Name: "general"}))
+	r, _ := newRunner(t, srv, withTools(&fakeTasks{}, AgentInfo{Name: "general"}))
 	ctx, turn := tracing.Tracer().Start(context.Background(), "roomd.turn")
 	ctx = tasks.WithRunMeta(ctx, tasks.RunMeta{RoomID: "!r", BotKey: "eve"})
 	id, err := r.Start(ctx, "s1", "rules", "check it please")
@@ -66,7 +66,7 @@ func TestRunSpans(t *testing.T) {
 	}
 	tool := tools[0]
 	if tracingtest.Attr(tool, tracing.ToolName) != "delegate" || tracingtest.Attr(tool, tracing.InputValue) != `{"task":"check it"}` ||
-		tracingtest.Attr(tool, tracing.OutputValue) != `{"status":"running","task_id":"t_1"}` {
+		tracingtest.Attr(tool, tracing.OutputValue) != `{"session":"s_1","status":"running","task_id":"t_1"}` {
 		t.Fatalf("tool span %v", tool.Attributes())
 	}
 }

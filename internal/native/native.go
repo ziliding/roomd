@@ -11,14 +11,16 @@
 //     line, the instructions Start receives (the room's rules for a seated
 //     agent, instructions_file for a headless one) and then one fixed block:
 //     for a headless agent the task block (headless), for a seated agent
-//     with workers the harness block that explains delegation. All of it is
+//     with delegate or ask the harness block that explains them. All of it is
 //     fixed per agent and room, as is the tool list, so every call starts
 //     with the same bytes and the endpoint's prefix cache stays warm.
-//   - A seated agent with workers is offered three tools: delegate,
-//     get_delegate_result and cancel_delegate (see internal/tasks). An agent
-//     with a Workspace is offered its tools too (internal/tools: read,
-//     write, edit, bash). A run calls the model, runs the tool calls it asks
-//     for, and calls it again, at most MaxToolRounds times in all. If the
+//   - An agent is offered the delegation tools its config lists (delegate,
+//     ask, get_delegate_result, cancel_delegate; see internal/tasks), with
+//     the agents it may name. An ask call waits for the task inside the
+//     tool call. An agent with a Workspace is offered its tools too
+//     (internal/tools: read, write, edit, bash). A run calls the model, runs
+//     the tool calls it asks for, and calls it again, at most MaxToolRounds
+//     times in all. If the
 //     last allowed answer still asks for tools, its text is the reply
 //     (marked partial), or the run fails when it has none.
 //   - A session's history is stored only when its run completes: the user
@@ -34,7 +36,8 @@
 //     was following one becomes lost.
 //   - A run is a native.run span under the span on Start's context, with
 //     one llm span per model call and one tool span per tool call (see
-//     internal/tracing). Delegate links its task to the tool span.
+//     internal/tracing). Delegate links its task to the tool span; an ask
+//     task's span is the tool span's child.
 package native
 
 import (
@@ -79,15 +82,19 @@ type Options struct {
 	DropTo      int
 	Log         *slog.Logger
 
-	// Bot is the bot's key; its tasks are filed under it.
+	// Bot is the agent's name; its tasks are filed under it.
 	Bot string
 	// UserName fills {{user}} in the harness block.
 	UserName string
-	// Workers the bot may delegate to. Empty, or Tasks nil: no tools.
-	Workers       []WorkerInfo
-	Tasks         Tasks
-	MaxToolRounds int // model calls per run, tool rounds included (default 4)
-	MaxOpenTasks  int // running tasks per bot (0: no limit)
+	// DelegationTools are the delegation tools the agent is offered
+	// (delegate, ask, get_delegate_result, cancel_delegate); Delegates the
+	// agents its delegate and ask calls may name. Either empty, or Tasks
+	// nil: no delegation tools.
+	DelegationTools []string
+	Delegates       []AgentInfo
+	Tasks           Tasks
+	MaxToolRounds   int // model calls per run, tool rounds included (default 4)
+	MaxOpenTasks    int // running tasks per caller (0: no limit)
 
 	// Workspace is the agent's workspace tools (nil: none).
 	Workspace Workspace
@@ -111,9 +118,10 @@ var _ agent.Backend = (*Runner)(nil)
 
 // Runner runs one native bot's turns.
 type Runner struct {
-	o       Options
-	tools   []Tool // nil: a plain chat bot
-	harness string // "" without tools
+	o          Options
+	tools      []Tool   // nil: a plain chat bot
+	delegation []string // the delegation tools offered
+	harness    string   // "" without a fixed block
 
 	mu   sync.Mutex
 	runs map[string]*run
@@ -136,9 +144,12 @@ func New(o Options) *Runner {
 		o.MaxToolRounds = DefaultMaxToolRounds
 	}
 	r := &Runner{o: o, runs: map[string]*run{}, boot: strconv.FormatInt(time.Now().UnixNano(), 36)}
-	if len(o.Workers) > 0 && o.Tasks != nil {
-		r.tools = toolSchemas(o.Workers)
-		r.harness = strings.ReplaceAll(harness, "{{user}}", o.UserName)
+	if len(o.Delegates) > 0 && o.Tasks != nil {
+		r.tools = toolSchemas(o.Delegates, o.DelegationTools)
+		for _, t := range r.tools {
+			r.delegation = append(r.delegation, t.Function.Name)
+		}
+		r.harness = harnessFor(o.DelegationTools, o.UserName)
 	}
 	if o.Workspace != nil {
 		for _, s := range o.Workspace.Specs() {

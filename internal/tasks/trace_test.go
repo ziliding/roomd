@@ -11,7 +11,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 )
 
-// A task is a root span linked to the delegate tool span; the worker's
+// A delegate task is a root span linked to the delegate tool span; the agent's
 // hermes.run is its child, and the span ends with the task's status and
 // result, with a worker.poll event per run status seen.
 func TestTaskSpanIsLinkedToTheToolCall(t *testing.T) {
@@ -37,8 +37,11 @@ func TestTaskSpanIsLinkedToTheToolCall(t *testing.T) {
 		tracingtest.Attr(span, "roomd.delegate.span_id") != tool.SpanContext().SpanID().String() {
 		t.Fatalf("delegate ids %v", span.Attributes())
 	}
-	if tracingtest.Attr(span, "roomd.task_id") != task.ID || tracingtest.Attr(span, "roomd.worker") != "general" ||
-		tracingtest.Attr(span, tracing.SessionID) != task.WorkerSID || tracingtest.Attr(span, "roomd.task_status") != transcript.TaskCompleted ||
+	sess, _ := f.store.GetSession(context.Background(), task.SessionID)
+	if tracingtest.Attr(span, "roomd.task_id") != task.ID || tracingtest.Attr(span, "roomd.agent") != "general" ||
+		tracingtest.Attr(span, "roomd.session_id") != task.SessionID || tracingtest.Attr(span, "roomd.depth") != "2" ||
+		tracingtest.Attr(span, "roomd.mode") != transcript.ModeDelegate ||
+		tracingtest.Attr(span, tracing.SessionID) != sess.BackendSID || tracingtest.Attr(span, "roomd.task_status") != transcript.TaskCompleted ||
 		tracingtest.Attr(span, tracing.OutputValue) != "Restarted it." || tracingtest.Attr(span, "roomd.run_id") != task.RunID {
 		t.Fatalf("task span attributes %v", span.Attributes())
 	}
@@ -70,5 +73,26 @@ func TestTaskSpanEndsOnCancelAndFailure(t *testing.T) {
 	if s := spans[1]; tracingtest.Attr(s, "roomd.task_status") != transcript.TaskFailed || s.Status().Code != codes.Error ||
 		s.Status().Description != "disk full" {
 		t.Fatalf("failed task span %v %v", s.Attributes(), s.Status())
+	}
+}
+
+// An ask task's span is a child of the ask tool span, in the caller's
+// trace, with no link.
+func TestAskTaskSpanIsAChildOfTheToolCall(t *testing.T) {
+	rec := tracingtest.Record(t)
+	f := newFixture(t, nil, completeWith("Done."))
+	ctx, tool := tracing.Tracer().Start(context.Background(), "tool")
+	res, err := f.m.Ask(WithDepth(ctx, 2), meta, DelegateRequest{Task: "do it", Allowed: []string{"general"}})
+	tool.End()
+	if err != nil || res.Status != transcript.TaskCompleted {
+		t.Fatalf("ask %+v, %v", res, err)
+	}
+	span := tracingtest.WaitNamed(t, rec, "task", 1)[0]
+	if span.Parent().SpanID() != tool.SpanContext().SpanID() || len(span.Links()) != 0 {
+		t.Fatalf("parent %v, links %v: want a child of the tool span", span.Parent(), span.Links())
+	}
+	if tracingtest.Attr(span, "roomd.mode") != transcript.ModeAsk || tracingtest.Attr(span, "roomd.depth") != "3" ||
+		tracingtest.Attr(span, "roomd.session_id") != res.Session || tracingtest.Attr(span, "roomd.delegate.span_id") != "" {
+		t.Fatalf("ask task span attributes %v", span.Attributes())
 	}
 }

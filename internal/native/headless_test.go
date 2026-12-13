@@ -84,8 +84,8 @@ var eveMeta = tasks.RunMeta{RoomID: "!r:example.com", BotKey: "eve", BotName: "E
 
 // A delegated task runs on a headless native agent: its tool calls run
 // through exec in the workdir, its final message is the task's report, a
-// NEEDS_INPUT line ends it needs_input, and a follow-up continues the same
-// session with the earlier tool calls in its history.
+// NEEDS_INPUT line ends it needs_input, and a task naming its session
+// continues it with the earlier tool calls in its history.
 func TestHeadlessTaskEndToEnd(t *testing.T) {
 	f := newHeadless(t, nil)
 	f.srv.Handle = func(n int, r nativetest.Request) nativetest.Reply {
@@ -130,12 +130,12 @@ func TestHeadlessTaskEndToEnd(t *testing.T) {
 		t.Fatalf("bash result %+v", res)
 	}
 
-	follow, err := f.m.Delegate(context.Background(), eveMeta, tasks.DelegateRequest{Task: "Yes, add eggs.", FollowUpOf: task.ID, Allowed: []string{"general"}})
+	follow, err := f.m.Delegate(context.Background(), eveMeta, tasks.DelegateRequest{Task: "Yes, add eggs.", Session: ended.SessionID, Allowed: []string{"general"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if follow.WorkerSID != ended.WorkerSID {
-		t.Fatalf("follow-up session %q, want %q", follow.WorkerSID, ended.WorkerSID)
+	if follow.SessionID != ended.SessionID {
+		t.Fatalf("follow-up session %q, want %q", follow.SessionID, ended.SessionID)
 	}
 	if done := f.waitEnd(t, follow.ID); done.Status != transcript.TaskCompleted || done.Result != "Added eggs." {
 		t.Fatalf("follow-up %+v", done)
@@ -187,8 +187,12 @@ func TestHeadlessTaskIsLostAfterARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	task, err := store.CreateTask(context.Background(), transcript.Task{RoomID: "!r:example.com", Bot: "eve", Worker: "general",
-		Task: "long work", WorkerSID: "task-{id}-1"})
+	sess, err := store.CreateSession(context.Background(), "eve", "general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.CreateTask(context.Background(), transcript.Task{RoomID: "!r:example.com", Bot: "eve", Agent: "general",
+		Task: "long work", SessionID: sess.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,5 +256,117 @@ func TestHeadlessRunSpans(t *testing.T) {
 	}
 	if llms != 2 || tls != 1 {
 		t.Fatalf("%d llm and %d tool spans under native.run, want 2 and 1", llms, tls)
+	}
+}
+
+// A headless native agent with ask hands part of its task to another
+// headless agent and waits: the inner task is filed under the asking agent,
+// one level deeper, its report is the ask tool's result, and it leaves no
+// notice. A chain deeper than max_depth is refused in the tool result.
+func TestHeadlessAgentAsksAnother(t *testing.T) {
+	store, err := transcript.Open(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	srv := nativetest.New(t)
+	var mu sync.Mutex
+	calls := map[string]int{}
+	srv.Handle = func(_ int, r nativetest.Request) nativetest.Reply {
+		mu.Lock()
+		calls[r.Model]++
+		n := calls[r.Model]
+		mu.Unlock()
+		if r.Model == "lookup-model" {
+			return nativetest.Reply{Content: "The answer is 42."}
+		}
+		if n == 1 {
+			return nativetest.Reply{ToolCalls: []nativetest.ToolCall{{ID: "c1", Name: "ask", Arguments: `{"task":"Find the answer."}`}}}
+		}
+		return nativetest.Reply{Content: "Looked it up: 42."}
+	}
+	ended := map[string]transcript.Task{}
+	newManager := func(maxDepth int) *tasks.Manager {
+		m := tasks.New(tasks.Options{Store: store, PollEvery: 5 * time.Millisecond, InlineChars: 200, MaxChars: 400, MaxDepth: maxDepth})
+		general := New(Options{Client: NewClient(srv.URL, "k", "worker-model"), History: store, Persona: "You are a careful helper.",
+			MaxMessages: 60, DropTo: 30, Bot: "general", MaxToolRounds: 10, Headless: true,
+			DelegationTools: []string{ToolAsk}, Delegates: []AgentInfo{{Name: "lookup", Description: "Looks things up."}}, Tasks: m})
+		lookup := New(Options{Client: NewClient(srv.URL, "k", "lookup-model"), History: store, Persona: "You look things up.",
+			MaxMessages: 60, DropTo: 30, Bot: "lookup", Headless: true})
+		m.AddWorker(tasks.Worker{Name: "general", Instructions: "Work.", Timeout: time.Minute, Runner: general})
+		m.AddWorker(tasks.Worker{Name: "lookup", Instructions: "Look up.", Timeout: time.Minute, Runner: lookup})
+		m.OnEnd(func(t transcript.Task) {
+			mu.Lock()
+			ended[t.ID] = t
+			mu.Unlock()
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(func() { cancel(); m.Wait() })
+		if err := m.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	waitEnded := func(id string) transcript.Task {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			mu.Lock()
+			task, ok := ended[id]
+			mu.Unlock()
+			if ok {
+				return task
+			}
+		}
+		t.Fatalf("task %s did not end", id)
+		return transcript.Task{}
+	}
+
+	m := newManager(3)
+	outer, err := m.Delegate(context.Background(), eveMeta, tasks.DelegateRequest{Task: "What is the answer?", Allowed: []string{"general"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := waitEnded(outer.ID); got.Status != transcript.TaskCompleted || got.Result != "Looked it up: 42." {
+		t.Fatalf("outer task %+v", got)
+	}
+	inner, err := store.GetTask(context.Background(), "t_2")
+	if err != nil || inner.Bot != "general" || inner.Agent != "lookup" || inner.Mode != transcript.ModeAsk || inner.Depth != 3 ||
+		inner.Status != transcript.TaskCompleted || inner.NoticedAt.IsZero() {
+		t.Fatalf("inner task %+v, %v", inner, err)
+	}
+	mu.Lock()
+	_, noticed := ended[inner.ID]
+	mu.Unlock()
+	if noticed {
+		t.Fatal("the ask task was announced")
+	}
+	var lookupInput, toolResult string
+	for _, r := range srv.Requests() {
+		if r.Model == "lookup-model" {
+			lookupInput = r.Messages[len(r.Messages)-1].Content
+		} else if last := r.Messages[len(r.Messages)-1]; last.Role == "tool" {
+			toolResult = last.Content
+		}
+	}
+	if lookupInput != "Find the answer.\n\nRequested by the agent general, working on a task for Eve." {
+		t.Fatalf("lookup input %q", lookupInput)
+	}
+	if !strings.Contains(toolResult, `"result":"The answer is 42."`) || !strings.Contains(toolResult, `"session":"s_2"`) {
+		t.Fatalf("ask tool result %s", toolResult)
+	}
+
+	// With max_depth 2, general may not ask anyone.
+	mu.Lock()
+	calls = map[string]int{}
+	mu.Unlock()
+	m = newManager(2)
+	outer, err = m.Delegate(context.Background(), eveMeta, tasks.DelegateRequest{Task: "Again?", Allowed: []string{"general"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitEnded(outer.ID)
+	reqs := srv.Requests()
+	if last := reqs[len(reqs)-1].Messages; !strings.Contains(last[len(last)-1].Content, "max_depth") {
+		t.Fatalf("tool result at depth 3 of 2: %+v", last[len(last)-1])
 	}
 }
