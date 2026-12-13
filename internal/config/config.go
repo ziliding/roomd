@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -166,7 +167,10 @@ func (m Memory) RetainOn() bool { return m.Enabled && (m.Retain.Enabled == nil |
 // here; check_in and memory also have a top-level block whose values a room
 // overrides.
 type Room struct {
-	ID          string   `yaml:"id"`
+	ID string `yaml:"id"`
+	// Transport is how the room's messages arrive and leave: TransportMatrix
+	// (default) or TransportStage (a desk room, served by the stage API).
+	Transport   string   `yaml:"transport"`
 	Name        string   `yaml:"name"`     // a label for logs; optional
 	Bots        []string `yaml:"bots"`     // the cast: seated agents taking part (default: every seated agent)
 	Notifier    string   `yaml:"notifier"` // the agent that posts roomd's notices here (default: the first in the cast)
@@ -226,6 +230,16 @@ func (r *Room) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+// Room transports.
+const (
+	TransportMatrix = "matrix"
+	TransportStage  = "stage"
+)
+
+// Desk reports whether r is a desk room: a room served by the stage API
+// instead of Matrix.
+func (r *Room) Desk() bool { return r.Transport == TransportStage }
+
 // Label names a room in logs: its name, else its id.
 func (r *Room) Label() string {
 	if r.Name != "" {
@@ -278,11 +292,24 @@ func (c *Config) RoomIDs() []string {
 	return ids
 }
 
-// RoomsOf returns the ids of the rooms the seated agent bot is in, in config order.
-func (c *Config) RoomsOf(bot string) []string {
+// DeskRoomIDs returns the desk rooms' ids in config order.
+func (c *Config) DeskRoomIDs() []string {
 	var ids []string
 	for _, r := range c.Rooms {
-		if slices.Contains(r.Bots, bot) {
+		if r.Desk() {
+			ids = append(ids, r.ID)
+		}
+	}
+	return ids
+}
+
+// MatrixRoomsOf returns the ids of the Matrix rooms the seated agent bot
+// is in, in config order. Desk rooms are left out: they need no sync loop
+// and no Matrix membership.
+func (c *Config) MatrixRoomsOf(bot string) []string {
+	var ids []string
+	for _, r := range c.Rooms {
+		if !r.Desk() && slices.Contains(r.Bots, bot) {
 			ids = append(ids, r.ID)
 		}
 	}
@@ -318,6 +345,9 @@ type Config struct {
 	Tracing    Tracing           `yaml:"tracing"`
 	// Search is the web search API behind the search tool.
 	Search Search `yaml:"search"`
+	// Stage is the stage API's HTTP server (nil: no stage API). Required
+	// when any room is a desk room.
+	Stage *Stage `yaml:"stage"`
 
 	// LegacyKeys names the old-shape keys that Parse converted: bots,
 	// workers, tasks and the keys inside them, and an inline base_url or
@@ -340,6 +370,18 @@ type Search struct {
 
 	P   *Provider `yaml:"-"` // the provider Provider names
 	Key string    `yaml:"-"` // resolved from KeyEnv
+}
+
+// Stage configures the stage API: the HTTP server desk rooms are served by.
+// A request to it starts agent runs with tools, so it listens only on a
+// named host and every request carries the bearer token.
+type Stage struct {
+	// Listen is host:port. The host is required and must not be an
+	// unspecified address (0.0.0.0, ::): loopback or a tailnet address.
+	Listen   string `yaml:"listen"`
+	TokenEnv string `yaml:"token_env"` // the env var holding the bearer token
+
+	Token string `yaml:"-"` // resolved from TokenEnv
 }
 
 // Search backends.
@@ -723,10 +765,23 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 			continue
 		}
 		r := room.ID
-		// Room IDs are "!opaque:server" before room version 12 and "!<hash>"
-		// (no server part) from v12 on; aliases ("#…") are not resolved.
-		if len(r) < 2 || r[0] != '!' || strings.ContainsAny(r, " \t\n") {
-			fail("room %q is not a room id (copy it from Room settings → Advanced; aliases are not resolved)", r)
+		switch room.Transport {
+		case "", TransportMatrix:
+			room.Transport = TransportMatrix
+			// Room IDs are "!opaque:server" before room version 12 and "!<hash>"
+			// (no server part) from v12 on; aliases ("#…") are not resolved.
+			if len(r) < 2 || r[0] != '!' || strings.ContainsAny(r, " \t\n") {
+				fail("room %q is not a room id (copy it from Room settings → Advanced; aliases are not resolved)", r)
+			}
+		case TransportStage:
+			if !deskRoomIDRe.MatchString(r) {
+				fail("desk room %q: its id is used in URLs and must match %s", r, deskRoomIDRe)
+			}
+			if c.Stage == nil {
+				fail("desk room %q needs the stage block (stage.listen, stage.token_env)", r)
+			}
+		default:
+			fail("room %q: transport must be %q or %q", r, TransportMatrix, TransportStage)
 		}
 		if seenRoom[r] {
 			fail("room %q listed twice", r)
@@ -760,6 +815,10 @@ func (c *Config) validate(lookupEnv func(string) (string, bool)) error {
 		}
 	}
 	c.validateRooms(fail)
+	if st := c.Stage; st != nil {
+		checkStageListen(st.Listen, fail)
+		st.Token = resolveEnv(lookupEnv, st.TokenEnv, "stage.token_env", fail)
+	}
 	c.validateCheckIn(fail)
 	if c.Router.Enabled {
 		switch r := &c.Router; {
@@ -1046,6 +1105,23 @@ func resolveEnv(lookupEnv func(string) (string, bool), name, field string, fail 
 		return ""
 	}
 	return strings.TrimSpace(v)
+}
+
+// deskRoomIDRe: a desk room's id is a path segment of the stage API.
+var deskRoomIDRe = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+// checkStageListen fails unless listen is host:port with a named host: an
+// empty or unspecified host (0.0.0.0, ::) would open the stage API on
+// every interface.
+func checkStageListen(listen string, fail func(string, ...any)) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil || port == "" {
+		fail("stage.listen %q must be host:port", listen)
+		return
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		fail("stage.listen %q: name the host to listen on (loopback or a tailnet address), not every interface", listen)
+	}
 }
 
 func isMXID(s string) bool {

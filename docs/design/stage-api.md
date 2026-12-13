@@ -1,6 +1,8 @@
 # Stage API: desk rooms over HTTP
 
-Status: spec, not implemented.
+Status: phase 1 in progress: desk rooms, posting and the event stream are
+built (#8); history, the command-line client, the typing/notice/reaction
+coverage and the multi-client guarantees are not yet.
 
 ## Problem Statement
 

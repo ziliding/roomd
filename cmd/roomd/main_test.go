@@ -22,6 +22,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/native"
 	"github.com/ziliding/hermes-roomd/internal/room"
 	"github.com/ziliding/hermes-roomd/internal/router"
+	"github.com/ziliding/hermes-roomd/internal/stage"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 	"github.com/ziliding/hermes-roomd/internal/turns"
 )
@@ -90,12 +91,45 @@ router: {enabled: true, base_url: "http://r/v1", model: m, key_env: T}
 	for _, k := range cfg.SeatedNames() {
 		posters[k], runners[k] = nopPoster{}, hermes.New("http://h/p/"+k, "k", "")
 	}
-	specs, _ := buildRooms(cfg, store, posters, runners, nil, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	specs, _ := buildRooms(cfg, store, posters, nil, runners, nil, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if _, ok := specs[0].Decider.(*router.Router); !ok {
 		t.Fatalf("group room decider %T, want the router", specs[0].Decider)
 	}
 	if _, ok := specs[1].Decider.(*turns.Rules); !ok {
 		t.Fatalf("dm room decider %T, want the turn rules", specs[1].Decider)
+	}
+}
+
+// A bot posts through its Matrix poster in a Matrix room and through its
+// stage poster in a desk room.
+func TestBuildRoomsDeskRoomPosters(t *testing.T) {
+	y := `
+homeserver: http://127.0.0.1:8008
+user: "@alex:z"
+bots:
+  ada:  { display: Ada,  mxid: "@ada:z",  access_token_env: T, hermes: { base_url: "http://h/p/ada",  key_env: T } }
+rooms:
+  - "!group:z"
+  - { id: desk, transport: stage }
+stage: { listen: "127.0.0.1:8650", token_env: T }
+`
+	cfg, err := config.Parse([]byte(y), func(string) (string, bool) { return "tok", true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range cfg.Rooms {
+		r.Rules = "rules for {{name}}"
+	}
+	store, err := transcript.Open(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	matrixPoster, deskPoster := nopPoster{}, &stage.Poster{Hub: stage.NewHub(0), Agent: "ada"}
+	specs, _ := buildRooms(cfg, store, map[string]room.Poster{"ada": matrixPoster}, map[string]room.Poster{"ada": deskPoster},
+		map[string]agent.Backend{"ada": hermes.New("http://h/p/ada", "k", "")}, nil, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if specs[0].Bots[0].Poster != room.Poster(matrixPoster) || specs[1].Bots[0].Poster != room.Poster(deskPoster) {
+		t.Fatalf("posters %T / %T", specs[0].Bots[0].Poster, specs[1].Bots[0].Poster)
 	}
 }
 
@@ -136,7 +170,7 @@ func TestBuildRoomsPerRoomCastAndBank(t *testing.T) {
 	for _, k := range cfg.SeatedNames() {
 		posters[k], runners[k] = nopPoster{}, hermes.New("http://h/p/"+k, "k", "")
 	}
-	specs, retainers := buildRooms(cfg, store, posters, runners, nil, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	specs, retainers := buildRooms(cfg, store, posters, nil, runners, nil, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	if len(specs) != 2 || len(retainers) != 2 {
 		t.Fatalf("specs %d retainers %d", len(specs), len(retainers))
