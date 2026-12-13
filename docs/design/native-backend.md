@@ -3,6 +3,8 @@
 Status: phases 1 to 4 are done (`internal/native`, `internal/tasks`,
 `internal/room/notice.go`, `internal/tracing`; every character's DM runs in
 roomd and is traced to Phoenix). Phase 5 is not started.
+`docs/design/agents.md` proposes the next step: bots and workers become one
+kind of agent, and workers move from Hermes to the native backend.
 
 ## Goal
 

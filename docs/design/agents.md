@@ -1,0 +1,432 @@
+# Agents: one kind of bot, with or without a room seat
+
+Status: proposed. Nothing in this document is implemented. It builds on
+`docs/design/native-backend.md` (phases 1 to 4 done) and replaces its
+`workers` block and its v1 non-goal "Replacing Hermes for the workers".
+
+## Goal
+
+roomd runs every model-driven participant as an **agent**: a backend, a
+model, a prompt and a set of tools. An agent with a **seat** holds a
+Matrix account and talks in rooms (today's bot). An agent without one is
+headless and only runs tasks handed to it by another agent (today's
+worker). Which tools an agent has, and which agents it may hand work to,
+are configuration.
+
+The headless agents run on the native backend, with a small tool set in
+the style of pi (`read`, `write`, `edit`, `bash`), so tasks no longer go
+through a Hermes profile. roomd becomes a pi-like agent runtime with a
+Matrix room layer on top.
+
+## Why
+
+- **Hermes as a worker costs more than it gives.** Its default
+  configuration is unusable without many overrides, those overrides need
+  maintenance across Hermes updates, and its system prompt pushes the
+  model to act without asking and to read every skill when unsure. The
+  worker profile's own rules lose against that prompt, as the persona did
+  (see "Why" in native-backend.md).
+- **A bot and a worker are the same thing.** Both are a model, a prompt,
+  tools and a session. roomd keeps two config shapes and two code paths
+  for them only because workers were Hermes profiles. With the native
+  backend able to run a tool loop, one shape covers both.
+- **roomd already holds a minimal runtime.** `internal/native` has the
+  model client, the tool loop, session history in SQLite and tracing. A
+  headless agent needs a different tool set and prompt on top of it, not
+  another system.
+
+## Non-goals
+
+- **Several Go modules.** roomd stays one module. Package boundaries are
+  enforced by depguard (see "Packages"). A module is split out only when a
+  second program uses that code.
+- **pi itself as a backend.** Considered and set aside: it would bring a
+  Node runtime, put the delegate tools in a TypeScript extension that
+  calls back into roomd, and add an external process to maintain. pi's
+  design (tool set, a short replaceable prompt, sessions) is the model for
+  the Go code instead. A `backend: pi` can still be added later beside
+  `hermes` and `native`.
+- **Hermes agents that delegate.** A `backend: hermes` agent has no
+  roomd tools; Hermes runs its own.
+- **Streaming**, and images in tasks (unchanged from native-backend.md).
+
+## The model
+
+```
+agent = backend + model + prompt + tools + delegates_to   [+ seat]
+
+seat  = Matrix account and device, cast in rooms, turn rules / router /
+        silence, room rules, group memory, notices
+```
+
+| | Seated agent | Headless agent |
+|---|---|---|
+| Input | the room's new messages, framed by `contextbuild` | a task text and one line naming who asked |
+| Output | a Matrix message | a task result |
+| Prompt | persona + room rules + harness block | prompt file + instructions file + tool block |
+| Session | per bot, room and generation, as today | one per task chain (see "Sessions") |
+| Can use `delegate` (async) | yes | no: it has no later turn to receive a notice |
+| Can use `ask` (sync) | yes | yes |
+| Can be delegated to | yes, in its own task session (phase 6) | yes |
+
+Every tool is available to every native agent, seated or not, except
+`delegate`, which needs a seat. A seated agent given `bash` or `read`
+sees their output in its own context, which is how the persona was lost
+under Hermes; roomd allows it and the README says so. The usual seated
+set is the delegation tools only.
+
+## Configuration
+
+```yaml
+providers:                      # named model endpoints, shared by agents
+  main:
+    api: chat                   # chat: POST {base_url}/chat/completions
+    base_url: https://api.example.com/v1
+    key_env: ROOMD_MODEL_KEY
+  chatgpt:
+    api: responses              # the Responses API, as Codex CLI sends it
+    auth: chatgpt               # ChatGPT sign-in instead of an API key
+    token_file: data/chatgpt-auth.json   # relative to the config file; roomd refreshes it in place
+
+agents:
+  eve:
+    display: Eve
+    blurb: "..."                # what the other seated agents read about her
+    seat:                       # present: the agent is in rooms
+      mxid: "@eve:example.com"
+      access_token_env: ROOMD_EVE_TOKEN
+      recovery_key_env: ROOMD_EVE_RECOVERY_KEY
+    backend: native
+    native:
+      provider: main
+      model: "<model id>"
+      fallback: {provider: main, model: "<model id>"}   # optional; see "Providers"
+      prompt_file: personas/eve.md
+      temperature: 0.8
+      max_tokens: 1024
+      vision: false
+      history: {max_messages: 60, drop_to: 30}
+      max_tool_rounds: 4
+      tools: [delegate, get_delegate_result, cancel_delegate]
+      delegates_to: [general, homelab]
+      max_open_tasks: 3
+
+  general:                      # no seat: headless
+    description: "General helper: look things up, read and change files, run commands."
+    backend: native
+    native:
+      provider: chatgpt
+      model: "<model id>"
+      fallback: {provider: main, model: "<model id>"}
+      prompt_file: rules/worker-prompt.md
+      instructions_file: rules/worker.md
+      max_tool_rounds: 40
+      tools: [read, write, edit, bash]
+      exec: [docker, exec, -i, roomd-sandbox]   # every workspace tool runs through this
+      workdir: /work
+      timeout: 30m
+
+  homelab:
+    description: "Checks and fixes services on the homelab."
+    backend: hermes
+    hermes:
+      base_url: http://127.0.0.1:8642/p/worker
+      key_env: ROOMD_WORKER_API_KEY
+    instructions_file: rules/worker.md
+    timeout: 30m
+
+delegation:                     # replaces the tasks block
+  poll_every: 5s
+  result_inline_chars: 4000
+  result_max_chars: 8000
+  max_depth: 3                  # agents in one ask/delegate chain, the first included
+```
+
+Rooms keep `bots:` as the cast; every name in it is a seated agent.
+
+### Validation
+
+At startup, in addition to today's checks:
+
+- Agent names match `[a-z][a-z0-9_]*`, because models write them in tool
+  calls.
+- `seat` is required for an agent named in any room's `bots`; `display`
+  is required with a seat. `description` is required for an agent named
+  in any `delegates_to`.
+- `tools` lists only known tools, each once. `delegate` needs a seat.
+  `get_delegate_result` and `cancel_delegate` need `delegate` or `ask`.
+- `delegates_to` is non-empty exactly when the agent has `delegate` or
+  `ask`, and names only defined agents, each once.
+- The graph of `delegates_to` edges has no cycle. A cycle names its agents
+  in the startup error.
+- A `backend: hermes` agent has no `tools`, `delegates_to` or `native`
+  block, and a native agent no `hermes` block.
+- A workspace tool (`read`, `write`, `edit`, `bash`) needs `exec`.
+- `provider` and `fallback.provider` name entries under `providers`.
+  `auth: chatgpt` needs `api: responses` and `token_file`; a provider
+  with `token_file` has no `key_env`.
+
+### Migration of the current config
+
+For one release, `Load` also accepts the current shape and converts it:
+each entry under `bots` becomes an agent with a seat (its `mxid`,
+`access_token_env`, `recovery_key_env` move into `seat`; `persona_file`
+becomes `prompt_file`; `native.workers` becomes `delegates_to`, with the
+three delegation tools), each entry under `workers` a headless Hermes
+agent, and `tasks` becomes `delegation`. Each native bot's `base_url` and
+`key_env` become an unnamed provider. A config that mixes the two shapes
+fails at startup. roomd logs one warning naming the old keys. README.md and
+`deploy/roomd.example.yaml` show only the new shape.
+
+## Packages
+
+```
+internal/agent      the contract: Run, Image, Backend, agent config types   → silence, tracing
+internal/native     Backend: the model client, the tool loop, sessions      → agent, tracing, transcript
+internal/hermes     Backend: the Runs API client                            → agent, tracing
+internal/tools      read, write, edit, bash over an exec prefix              → agent
+internal/tasks      delegation: tasks, sessions, delegate/ask, notices       → agent, tracing, transcript
+internal/room       the room layer; wires everything                        → anything
+```
+
+Today the contract lives in `internal/hermes` (`hermes.Run`,
+`hermes.Image`, the `Runner` shape), so `native` and `tasks` import the
+Hermes client to describe their own runs. Phase 1 moves these types to
+`internal/agent`. `Run.Reply`, which uses the leaf package `silence` to
+recognise a silent reply, moves with `Run`.
+
+depguard rules in `.golangci.yml`, checked by `mise run test`:
+
+- `agent`, `native`, `hermes`, `tools` and `tasks` do not import
+  `matrixio`, `room`, `router`, `turns`, `roster` or `checkin`.
+- `native` and `hermes` do not import each other.
+- `agent` imports nothing from roomd except `silence` and `tracing`.
+
+## Tools
+
+### Delegation
+
+**`delegate`** (seated agents only) is today's tool with two changes: the
+target property is `agent` instead of `worker` (an enum of
+`delegates_to`, left out when there is one target), and `follow_up_of` is
+replaced by `session` (see "Sessions"). It returns at once with
+`{"task_id", "session", "status": "running"}`; the outcome arrives as a
+notice, exactly as today.
+
+**`ask`** hands work to another agent and waits for it:
+
+```json
+{"name": "ask",
+ "description": "Hand work to another agent and wait for its report. Use it for work you need the answer to before you go on.",
+ "parameters": {"type": "object", "required": ["task"], "properties": {
+   "agent":   {"type": "string", "enum": ["..."], "description": "Which agent does the work: <name>: <description>; …"},
+   "task":    {"type": "string", "description": "What to do and what to report, self-contained: the agent sees nothing of your context."},
+   "session": {"type": "string", "description": "Optional. A session id from an earlier ask or delegate, to continue that conversation."}}}}
+```
+
+- It creates a task row like `delegate`, runs the target, and returns
+  when the task ends: `{"task_id", "session", "status", "result",
+  "truncated"}`, with `result` cut at `result_max_chars`.
+- It never leaves a notice: the result is the tool result.
+- The wait is bounded by the target's `timeout` and by the caller's own
+  deadline, whichever comes first. When the wait ends first, the target
+  run is stopped and the task fails with "timed out".
+- A seated agent that calls `ask` keeps its turn open for the whole wait.
+  A wait longer than the room's `background_after` hands the run to the
+  background like any long run; `Steer` stays refused for native runs.
+
+**`get_delegate_result`** and **`cancel_delegate`** are unchanged and
+cover tasks started by either tool.
+
+**Depth.** Each run carries its chain depth on the context. The first
+agent in a chain is depth 1. `delegate` and `ask` refuse with an error in
+the tool result when the target would exceed `max_depth`. The startup
+cycle check makes the chain finite; `max_depth` keeps it short.
+
+### Workspace tools
+
+Modelled on pi's. Every call runs as a command through the agent's `exec`
+prefix: roomd appends `sh -c <script>` to the prefix and runs it, so the
+command executes wherever the prefix puts it (a container, another user
+through `sudo -u`, a `bwrap` sandbox). The prefix is required so that a
+tool call never runs with roomd's own user, which can read the
+deployment's tokens and keys. Every command starts in `workdir`.
+
+| Tool | Parameters | Does |
+|---|---|---|
+| `read` | `path`, `offset` (line, from 1), `limit` (lines, default and maximum 2000) | Returns those lines, numbered, and the file's line count. |
+| `write` | `path`, `content` | Writes the file, creating parent directories; content goes on stdin. |
+| `edit` | `path`, `old`, `new` | roomd reads the file through `exec`, replaces `old`, which must occur exactly once, and writes it back. Errors name the number of matches. |
+| `bash` | `command`, `timeout` (default 2m, maximum the agent's `timeout`) | Runs the command; returns exit code, stdout and stderr. |
+
+- Output over `output_max_chars` (default 16000) keeps the first and the
+  last part, with a line saying how much was cut.
+- A tool result is the only place a command's output enters the model's
+  context.
+- Prefixes that re-parse their arguments as a shell line (`ssh`) are not
+  supported in v1; see "Open questions".
+- `fetch` and `search` are later tools in the same package; see "Open
+  questions".
+
+## Sessions
+
+A session is one conversation between a caller and a target agent. It
+generalises the task's `worker_sid` and `follow_up_of`.
+
+```sql
+CREATE TABLE sessions (
+  id          TEXT PRIMARY KEY,   -- s_<n>, short so the model copies it reliably
+  caller      TEXT NOT NULL,      -- the agent that opened it
+  agent       TEXT NOT NULL,      -- the agent that works in it
+  backend_sid TEXT NOT NULL,      -- the id the backend keeps history under: s_<n>-<unix time>
+  created_at  INTEGER NOT NULL,
+  used_at     INTEGER NOT NULL
+);
+```
+
+The `tasks` table gains `session_id` and `mode` (`delegate` or `ask`) and
+loses `follow_up_of` and `worker_sid`.
+
+- `delegate` or `ask` without `session` opens a new session; with it, the
+  task runs in that session and the target keeps its earlier context.
+- A session belongs to its caller: another agent naming it gets an
+  error. Naming a session whose task is still running gets an error.
+- `agent`, when given with `session`, must match the session's agent.
+- A native target keeps the history in `native_messages` under
+  `backend_sid`, with the same truncation rules as a seated session; a
+  Hermes target gets `backend_sid` as its Hermes session id. The creation
+  time in `backend_sid` keeps a new database from continuing an old
+  Hermes session.
+- Sessions unused for 30 days are deleted with their history.
+
+A seated agent that is delegated to (phase 6) works in a task session
+separate from its room sessions. Its room self does not see that work,
+and the task session does not see the room.
+
+## Headless runs
+
+A headless native agent's system message is built once at startup and is
+byte-identical on every call:
+
+```
+<prompt_file>
+
+<instructions_file>
+
+<tool block: fixed text in the binary>
+```
+
+The tool block states:
+
+- The input is a task from another agent. The final message is the
+  report that agent receives: what was done, what was found, what is
+  left. Tool output stays here; the report says what it showed.
+- When the task needs a decision only the requester can make, stop and end
+  the report with one line `NEEDS_INPUT: <one concrete question>`.
+- Long output is cut; read files in parts with `offset` and `limit`.
+
+The run's input is the task text and the line naming who asked, as for a
+Hermes worker today. `max_tool_rounds` bounds the run; a run that reaches
+it with text completes with a note that the report is unfinished, as
+today. A headless run lives in roomd's process: after a restart its task
+becomes `lost` and the caller gets the usual notice (for `delegate`) or
+nothing (for `ask`, whose caller's run ended with the restart).
+
+## Providers
+
+- `api: chat` is today's client (`/chat/completions`).
+- `api: responses` is a second client for the Responses API, as Codex
+  CLI sends it to the ChatGPT backend. Its request shape, headers and
+  endpoint are copied from Codex CLI's source when phase 5 starts.
+- `auth: chatgpt` reads the access token, refresh token and account id
+  from `token_file`. Before a token expires, roomd refreshes it and writes
+  the file back (write to a temporary file, then rename). One provider
+  entry owns one token file, so two agents never refresh the same token
+  at once. The file is created once with `codex login` on a machine with
+  a browser and copied into the deployment; `deploy/data/` is git-ignored.
+- `token_file` is the one exception to "secrets reach roomd only through
+  `*_env` keys": a refresh token changes when used, so it cannot live in
+  an environment variable. AGENTS.md and the README state the exception
+  in the same commit.
+- `fallback`: when the primary call fails with a rate limit (HTTP 429) or
+  an authentication error, the same request goes once to the fallback
+  provider and model, and the `llm` span records `roomd.fallback=true`.
+  The fallback is used for that one call; the next call tries the primary
+  again.
+
+Using a ChatGPT subscription from a harness other than Codex is not
+covered by a published OpenAI policy. The deployment has one human user,
+on a self-hosted homeserver. `fallback` keeps the bots running if the
+subscription stops working.
+
+## Tracing
+
+- A headless native run is a `native.run` span under its `task` span,
+  as `hermes.run` is today, so its `llm` and `tool` spans are visible in
+  Phoenix without the Hermes plugin.
+- An `ask` task is a child of the `ask` tool span: the caller waits for it,
+  so it belongs inside the caller's trace.
+- A `delegate` task stays a root span with the delegate tool span's ids,
+  as today.
+- Every `task` span records `roomd.session_id` and `roomd.depth`.
+
+## Phases
+
+Each phase ends with `mise run test` green and a deploy that changes
+nothing the user sees, except where the phase says otherwise.
+
+**1. The contract package.** `internal/agent` with `Run`, `Image` and the
+`Backend` interface; `hermes`, `native`, `tasks` and `room` use them;
+depguard rules on. No behaviour change.
+
+**2. One config shape.** `providers`, `agents`, `seat`, `delegation`;
+the conversion from the old shape; README.md and
+`deploy/roomd.example.yaml` rewritten. Tests: the old and the new example
+configs load to the same agents; each validation rule above has a failing
+config. No behaviour change.
+
+**3. Headless native agents.** `internal/tools` with `read`, `write`,
+`edit`, `bash` over `exec`; the headless prompt; `backend: native`
+without a seat as a delegation target. Tests run the tools with `exec: [env]`
+(the command runs locally) in a temporary directory, and a full task
+against the fake model server. Done when a delegated task runs
+end to end on a native `general` beside the Hermes one.
+
+**4. Sessions and `ask`.** The `sessions` table, `session` on both tools,
+`ask`, `max_depth`, the cycle check. Tests: a continued session keeps its
+history; a foreign or running session is refused; `ask` returns the
+result as the tool result and leaves no notice; a chain deeper than
+`max_depth` is refused; a cyclic config fails to load.
+
+**5. Responses API and ChatGPT sign-in.** The second client, token
+refresh, `fallback`. Tests against a fake Responses server and a fake
+token endpoint: refresh before expiry rewrites the file; a 429 goes to
+the fallback once.
+
+**6. Delegating to seated agents.** A seated agent as a `delegates_to`
+target, working in a task session with its persona and a task harness
+block instead of the room rules.
+
+**7. Hermes workers retired.** The remaining Hermes workers move to native
+agents, one at a time, each kept switchable by one line until the native
+one has run for a while.
+
+Phase 5 of native-backend.md (persona tuning) touches only the seated
+agents' prompts and can run before, between or after these.
+
+## Open questions
+
+- **`ssh` as `exec`.** It joins its arguments into one shell line on the
+  remote side, so the appended script needs quoting there and nowhere
+  else. Either a `remote: ssh` mode that quotes, or a small agent on the
+  remote host that reads the script from stdin.
+- **`fetch` and `search`.** Which search API; whether `fetch` returns
+  HTML converted to text in roomd or leaves that to `bash` with `curl`.
+- **Skills.** A directory of Markdown files whose names and one-line
+  descriptions go into the tool block, read with `read` when the task
+  needs one. Nothing in the prompt asks the agent to read them all.
+- **Compaction.** Headless sessions with many tool rounds grow faster than
+  room sessions. Truncation at a user message may cut a task's whole
+  history; a summary of the dropped part may be needed for long sessions.
+- **Telling the room self about task-session work** once seated agents
+  can be delegated to (phase 6).
