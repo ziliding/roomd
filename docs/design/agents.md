@@ -1,8 +1,8 @@
 # Agents: one kind of bot, with or without a room seat
 
 Status: phases 1 (`internal/agent`, the depguard rules), 2 (one config
-shape), 3 (headless native agents, `internal/tools`) and 4 (sessions and
-`ask`) are done. It builds on
+shape), 3 (headless native agents, `internal/tools`), 4 (sessions and
+`ask`) and 6 (delegating to seated agents) are done. It builds on
 `docs/design/native-backend.md` (phases 1 to 4 done) and replaces its
 `workers` block and its v1 non-goal "Replacing Hermes for the workers".
 
@@ -69,7 +69,7 @@ seat  = Matrix account and device, cast in rooms, turn rules / router /
 | Session | per bot, room and generation, as today | one per task chain (see "Sessions") |
 | Can use `delegate` (async) | yes | no: it has no later turn to receive a notice |
 | Can use `ask` (sync) | yes | yes |
-| Can be delegated to | yes, in its own task session (phase 6) | yes |
+| Can be delegated to | yes, with `backend: native`, in its own task session (phase 6) | yes |
 
 Every tool is available to every native agent, seated or not, except
 `delegate`, which needs a seat. A seated agent given `bash` or `read`
@@ -165,6 +165,9 @@ At startup, in addition to today's checks:
   `get_delegate_result` and `cancel_delegate` need `delegate` or `ask`.
 - `delegates_to` is non-empty exactly when the agent has `delegate` or
   `ask`, and names only defined agents, each once.
+- A seated agent named in a `delegates_to` has `backend: native` and an
+  `instructions_file`; a seated agent no `delegates_to` names has neither
+  `instructions_file` nor `timeout`.
 - The graph of `delegates_to` edges has no cycle. A cycle names its agents
   in the startup error.
 - A `backend: hermes` agent has no `tools`, `delegates_to` or `native`
@@ -316,7 +319,9 @@ loses `follow_up_of` and `worker_sid`.
 
 A seated agent that is delegated to (phase 6) works in a task session
 separate from its room sessions. Its room self does not see that work,
-and the task session does not see the room.
+and the task session does not see the room. The two never share a key in
+`native_messages`: a task session's history is under its `backend_sid`
+(`s_<n>-<unix time>`), a room session's under the room's session id.
 
 ## Headless runs
 
@@ -538,6 +543,52 @@ the fallback once.
 target, working in a task session with its persona and a task harness
 block instead of the room rules.
 
+Done, with these decisions beyond the text above:
+
+- **Native only.** A seated agent named in a `delegates_to` needs
+  `backend: native`. A Hermes profile keeps one memory (and skills) for all
+  its sessions, so its room self would read the task work; roomd cannot
+  keep the two apart there.
+- **A second runner.** roomd builds two `native.Runner`s for such an agent
+  from the same config: the room runner, as before, and a task runner
+  registered with the Manager as its `tasks.Worker` (`native.Options`
+  `SeatedTask`). Both share the provider, model, sampling, `history` and
+  `max_tool_rounds` (no separate key for task runs; the 4-round seated
+  default applies to both).
+- **Prompt.** The task run's system message is the persona
+  (`prompt_file`), its `instructions_file` in place of the room's rules
+  (required for a seated target; `deploy/rules/task.md` is a committed
+  generic one), the headless task block unchanged, and a seated part
+  (`seatedTask` in `internal/native`) saying that the conversation is apart
+  from its rooms and the report goes to the asking agent. Nothing in it is
+  templated: `{{name}}` and `{{user}}` are filled only in room rules. The
+  input is the task text and the usual "Requested by" line, as for a
+  headless agent.
+- **Invisible in the room.** A task run is a run in the Manager like any
+  other task: no Matrix post, no typing, no turn and no turn lock, so the
+  agent may speak in its rooms while one of its task runs goes on.
+- **Tools.** The task runner offers the agent's `tools` without
+  `delegate` (a task run has no later turn to receive a notice), with
+  `get_delegate_result` and `cancel_delegate` only beside `ask`. The room
+  runner keeps all of them. A `bash` call in a task run is capped by the
+  agent's `timeout` (default 30m once some `delegates_to` names it); in a
+  room run by `hermes_timeout`.
+- **Memory and notices.** A task run has no Hindsight recall, and nothing
+  of it is retained: recall and retain belong to the room layer, which a
+  task run never passes through. Its own `ask` tasks never leave notices,
+  so its room self receives nothing from task work. The delegated task's
+  notice goes to its caller as for any task.
+- **Identity, depth and cycles.** Tasks a seated agent's task run starts
+  are filed under the agent's name (one `bot` value for both selves), so
+  they count against one `max_open_tasks`, and `get_delegate_result` and
+  sessions belong to the agent, not to one self. Its asks name it by its
+  display name in the target's input line (`tasks.Worker.Display`).
+  `max_depth` and the cycle check treat seated agents exactly as headless
+  ones: a delegation edge is per agent, so Eve → Ada → Eve is a cycle even
+  though the second Eve would be a task run.
+- `instructions_file` and `timeout` on a seated agent that no
+  `delegates_to` names are refused at startup.
+
 **7. Hermes workers retired.** The remaining Hermes workers move to native
 agents, one at a time, each kept switchable by one line until the native
 one has run for a while.
@@ -559,5 +610,6 @@ agents' prompts and can run before, between or after these.
 - **Compaction.** Headless sessions with many tool rounds grow faster than
   room sessions. Truncation at a user message may cut a task's whole
   history; a summary of the dropped part may be needed for long sessions.
-- **Telling the room self about task-session work** once seated agents
-  can be delegated to (phase 6).
+- **Telling the room self about task-session work.** Phase 6 keeps the
+  two fully apart: the room self is told nothing. A later change could
+  add a line to its next turn, or retain task reports into its memory.

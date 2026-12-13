@@ -294,8 +294,9 @@ native agent that roomd runs itself (see
   with `delegate(session: <the task's session>)`, which continues in the
   same worker session.
 - **Chains.** A headless native agent with `ask` can hand part of its task
-  to the headless agents in its own `delegates_to`; their tasks are filed
-  under it, not under the bot. `delegation.max_depth` (default 3) is the
+  to the agents in its own `delegates_to`; their tasks are filed
+  under it, not under the bot. A bot can be a worker too; see
+  [Delegating to a seated agent](#delegating-to-a-seated-agent). `delegation.max_depth` (default 3) is the
   most agents in one chain, the first included: a `delegate` or `ask` whose
   worker would be deeper is refused in the tool result. `delegates_to` may
   not form a cycle (checked at startup).
@@ -370,8 +371,62 @@ with a long-running container, for example `docker run -d --name
 roomd-sandbox -v /srv/roomd-work:/work <image with sh and your tools> sleep
 infinity`. The user that runs roomd needs to be able to run `docker exec`.
 
+#### Delegating to a seated agent
+
+A seated native agent can be a worker as well: name it in another agent's
+`delegates_to`, give it a `description` and an `instructions_file`
+(`timeout` is optional, default 30m). Tasks delegated to it run on a second
+runner of its own, beside the one that writes its room replies:
+
+- **Its persona, not the room.** The system message is its
+  `native.prompt_file`, a blank line, its `instructions_file` in place of
+  the room's rules, the fixed task block of a headless agent (report,
+  `NEEDS_INPUT`, cut output), and a part saying that this conversation is
+  apart from its rooms and that the report goes to the agent that asked.
+  `deploy/rules/task.md` is a starting point for the instructions.
+- **Invisible in the room.** A task run posts nothing, shows no typing and
+  takes no turn: it is a headless run in roomd's process, like any task.
+  The agent may talk in its rooms while one of its task runs is going.
+- **Sessions apart.** Its task sessions are the task's sessions (`s_<n>`),
+  stored under their own ids, and its room sessions are untouched: its room
+  self does not see the task work, and the task run sees nothing of the
+  room. Nothing tells the room self that a task ran.
+- **Memory and notices.** A task run has no group memory: nothing is
+  recalled into it and nothing of it is retained. Its tools in a task run
+  are its `tools` without `delegate`, which needs a later turn to receive
+  the notice; `get_delegate_result` and `cancel_delegate` stay only beside
+  `ask`. So a task run leaves no notice for the agent's room self; the
+  notice of the delegated task itself goes to the agent that delegated.
+- **Limits.** Its own `ask` calls are filed under it, one level deeper in
+  the chain, and count against its `max_open_tasks` together with its room
+  self's tasks. `delegation.max_depth` and the cycle check cover seated
+  agents exactly as headless ones: an agent that delegates to Ada cannot be
+  in Ada's `delegates_to`, directly or through others. `native.history` and
+  `native.max_tool_rounds` are shared by both runners; raise
+  `max_tool_rounds` for an agent with workspace tools that runs tasks. A
+  `bash` call in a task run is capped by its `timeout`.
+- Only `backend: native` seated agents can be delegated to: a Hermes
+  profile keeps one memory for all its sessions, so its room self would
+  read the task work.
+
+```yaml
+agents:
+  ada:
+    display: Ada
+    description: "Ada, who keeps the garden: plants, seasons, what to sow when."
+    seat: {mxid: "@ada:example.com", access_token_env: ROOMD_ADA_TOKEN}
+    backend: native
+    native: {provider: main, model: "<model id>", prompt_file: personas/ada.md}
+    instructions_file: rules/task.md
+  eve:
+    # ...
+    tools: [delegate, get_delegate_result, cancel_delegate]
+    delegates_to: [general, ada]
+```
+
 The design, the probe results behind the tool prompt, and what comes next
-are in [docs/design/native-backend.md](docs/design/native-backend.md).
+are in [docs/design/native-backend.md](docs/design/native-backend.md) and
+[docs/design/agents.md](docs/design/agents.md).
 
 ### Commands
 
@@ -483,7 +538,7 @@ task                  a delegated task: its own root span, linked to the delegat
 │                     (a task from ask: a child of the ask tool span); session, depth
 ├─ worker.poll        events: one per run status seen
 ├─ hermes.run         a Hermes worker's run (its tool calls stay in Hermes; join them by session.id)
-└─ native.run         a headless native agent's run
+└─ native.run         a headless native agent's run, or a seated agent's task run
    ├─ llm             one model call
    └─ tool            one workspace tool call: name, arguments, result
 ```
@@ -622,12 +677,16 @@ deploy/roomd.service        systemd user unit
     [Headless native agents](#headless-native-agents).
   - `delegates_to`: the agents `delegate` and `ask` may name, required
     exactly when the agent has one of them. Each one is a headless agent,
-    Hermes or native. The `delegates_to` edges may not form a cycle.
+    Hermes or native, or a seated native agent (see
+    [Delegating to a seated agent](#delegating-to-a-seated-agent)). The
+    `delegates_to` edges may not form a cycle.
   - `max_open_tasks`: running tasks per agent, from `delegate` and `ask`,
     all targets together (default 3 with `delegate` or `ask`).
-  - `instructions_file` and `timeout` for a headless agent: the file sent
-    as each task's instructions (required), and the most a task's run may
-    take (default 30m; then it is stopped and the task fails).
+  - `instructions_file` and `timeout` for an agent tasks run on: the file
+    sent as each task's instructions (required), and the most a task's run
+    may take (default 30m; then it is stopped and the task fails). Every
+    headless agent runs tasks; a seated agent only when some `delegates_to`
+    names it, and only with `backend: native`.
 - **`delegation`:** `poll_every` (default 5s), `result_inline_chars` (the
   most report text a notice carries, default 4000), `result_max_chars` (the
   most `get_delegate_result` and `ask` return, default 8000), `max_depth`

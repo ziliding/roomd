@@ -1,7 +1,9 @@
 // Package tasks runs the work one agent hands to another: each task is one
 // run on the working agent (a headless agent: a Hermes profile, or a native
-// agent with workspace tools), recorded in the tasks table and polled until
-// it ends. Every agent is driven through the same Runner interface.
+// agent with workspace tools; or a seated native agent, through a runner of
+// its own apart from its room runner), recorded in the tasks table and
+// polled until it ends. Every agent is driven through the same Runner
+// interface.
 //
 //   - A session is one conversation between a caller and the agent working
 //     in it (the sessions table). Every task runs in a session, on the
@@ -17,7 +19,9 @@
 //     or when the asking run's context ends, whichever is first; the run is
 //     then stopped and the task fails as timed out.
 //   - The working agent's input is the task text and one line naming who
-//     asked; nothing else from the chat reaches it.
+//     asked; nothing else from the chat reaches it. A seated agent working
+//     on a task is no different: its task sessions are not its room
+//     sessions, and its task runs post nothing to any room.
 //   - Each run carries its chain depth on its context (WithDepth; the first
 //     agent of a chain is 1) and a RunMeta naming the agent that runs, so
 //     its own delegate or ask calls are filed under it. A call whose agent
@@ -123,6 +127,7 @@ type Runner interface {
 // Worker is one agent that tasks run on.
 type Worker struct {
 	Name         string
+	Display      string // the name its runs give in their own calls ("": Name)
 	Description  string
 	Instructions string // sent as each run's instructions
 	Timeout      time.Duration
@@ -375,7 +380,7 @@ func (m *Manager) begin(ctx context.Context, meta RunMeta, req DelegateRequest, 
 		return transcript.Task{}, Worker{}, err
 	}
 	input := text + "\n\n" + requestedBy(meta)
-	runCtx := WithDepth(WithRunMeta(m.startSpan(ctx, t, sess.BackendSID, input, false), targetMeta(meta, name)), depth)
+	runCtx := WithDepth(WithRunMeta(m.startSpan(ctx, t, sess.BackendSID, input, false), targetMeta(meta, w)), depth)
 	startCtx, cancel := context.WithTimeout(runCtx, time.Minute)
 	defer cancel()
 	runID, err := w.Runner.Start(startCtx, sess.BackendSID, w.Instructions, input)
@@ -400,10 +405,10 @@ func (m *Manager) begin(ctx context.Context, meta RunMeta, req DelegateRequest, 
 
 // targetMeta is the RunMeta of the run that works on a task: the chain's
 // room and request, with the working agent as its bot.
-func targetMeta(meta RunMeta, name string) RunMeta {
+func targetMeta(meta RunMeta, w Worker) RunMeta {
 	t := meta
 	t.Origin = or(meta.Origin, meta.BotName)
-	t.BotKey, t.BotName = name, name
+	t.BotKey, t.BotName = w.Name, or(w.Display, w.Name)
 	return t
 }
 

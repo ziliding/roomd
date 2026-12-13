@@ -84,7 +84,8 @@ type Agent struct {
 
 	// InstructionsFile is sent as the instructions of each task this agent
 	// runs (relative to the config file). Timeout ends such a task's run.
-	// Both are for headless agents.
+	// Both are for agents tasks run on: every headless agent, and a seated
+	// agent some delegates_to names.
 	InstructionsFile string        `yaml:"instructions_file"`
 	Timeout          time.Duration `yaml:"timeout"`
 
@@ -230,6 +231,33 @@ func (c *Config) SeatedNames() []string {
 	return names
 }
 
+// TaskAgentNames returns the names of the agents tasks run on, sorted:
+// every headless agent, and every seated agent some delegates_to names.
+func (c *Config) TaskAgentNames() []string {
+	targets := c.delegationTargets()
+	var names []string
+	for _, n := range c.AgentNames() {
+		if a := c.Agents[n]; a != nil && (!a.Seated() || targets[n]) {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// delegationTargets returns the agents named in some delegates_to.
+func (c *Config) delegationTargets() map[string]bool {
+	targets := map[string]bool{}
+	for _, a := range c.Agents {
+		if a == nil {
+			continue
+		}
+		for _, t := range a.DelegatesTo {
+			targets[t] = true
+		}
+	}
+	return targets
+}
+
 // HeadlessNames returns the names of the agents without a seat, sorted.
 func (c *Config) HeadlessNames() []string {
 	var names []string
@@ -247,7 +275,8 @@ func (c *Config) applyAgentDefaults() {
 			p.API = APIChat
 		}
 	}
-	for _, a := range c.Agents {
+	targets := c.delegationTargets()
+	for name, a := range c.Agents {
 		if a == nil {
 			continue
 		}
@@ -260,7 +289,7 @@ func (c *Config) applyAgentDefaults() {
 		if a.MaxOpenTasks == 0 && a.delegates() {
 			a.MaxOpenTasks = DefaultMaxOpenTasks
 		}
-		if a.Timeout == 0 && !a.Seated() {
+		if a.Timeout == 0 && (!a.Seated() || targets[name]) {
 			a.Timeout = DefaultAgentTimeout
 		}
 		if n := a.Native; n != nil {
@@ -315,7 +344,7 @@ func (c *Config) validateAgents(lookupEnv func(string) (string, bool), fail func
 	}
 	names := map[string]string{strings.ToLower(c.UserDisplay): "user_display"}
 	mxids := map[string]string{c.User: "user"}
-	targets := map[string]bool{} // agents named in some delegates_to
+	targets := c.delegationTargets()
 	for _, name := range c.AgentNames() {
 		a := c.Agents[name]
 		where := "agents." + name
@@ -350,16 +379,14 @@ func (c *Config) validateAgents(lookupEnv func(string) (string, bool), fail func
 					s.RecoveryKey = resolveEnv(lookupEnv, s.RecoveryKeyEnv, where+".seat.recovery_key_env", fail)
 				}
 			}
-			if a.InstructionsFile != "" || a.Timeout != 0 {
-				fail("%s", laterPhase(where, "instructions_file and timeout on a seated agent (delegating to a seated agent)", 6))
+			if !targets[name] && (a.InstructionsFile != "" || a.Timeout != 0) {
+				fail("%s: instructions_file and timeout on a seated agent are for the tasks other agents delegate to it; no delegates_to names %s", where, name)
 			}
-		} else {
-			if strings.TrimSpace(a.InstructionsFile) == "" {
-				fail("%s.instructions_file is required for an agent without a seat", where)
-			}
-			if a.Timeout < 0 {
-				fail("%s.timeout must be positive", where)
-			}
+		} else if strings.TrimSpace(a.InstructionsFile) == "" {
+			fail("%s.instructions_file is required for an agent without a seat", where)
+		}
+		if a.Timeout < 0 {
+			fail("%s.timeout must be positive", where)
 		}
 		switch a.Backend {
 		case BackendHermes:
@@ -386,9 +413,6 @@ func (c *Config) validateAgents(lookupEnv func(string) (string, bool), fail func
 			fail("%s.backend %q must be hermes or native", where, a.Backend)
 		}
 		c.validateTools(where, a, fail)
-		for _, t := range a.DelegatesTo {
-			targets[t] = true
-		}
 	}
 	for _, t := range c.AgentNames() {
 		a := c.Agents[t]
@@ -399,7 +423,15 @@ func (c *Config) validateAgents(lookupEnv func(string) (string, bool), fail func
 			fail("agents.%s.description is required (agents that delegate to it read it to choose it)", t)
 		}
 		if a.Seated() {
-			fail("%s", laterPhase("agents."+t, "delegating to a seated agent", 6))
+			// A Hermes profile keeps one memory for all its sessions, so its
+			// room self would read the task work; roomd keeps a native
+			// agent's task sessions apart.
+			if a.Backend != BackendNative {
+				fail("agents.%s: a seated agent that others delegate to needs backend: native (a Hermes profile shares its memory between its room and its tasks)", t)
+			}
+			if strings.TrimSpace(a.InstructionsFile) == "" {
+				fail("agents.%s.instructions_file is required for a seated agent that others delegate to (it replaces the room's rules in a task run)", t)
+			}
 		}
 	}
 	if cycle := c.delegationCycle(); cycle != nil {

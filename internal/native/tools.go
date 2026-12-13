@@ -72,6 +72,12 @@ The requester's answer arrives as your next task in this same conversation, and 
 
 Tool output that is too long is cut in the middle. Read long files in parts with the offset and limit of ` + "`read`" + `, and narrow command output (grep, head, tail) before printing it.`
 
+// seatedTask follows the task block in a seated agent's task run. The
+// persona above it is the agent's own; this conversation is not a room.
+const seatedTask = `## A task outside your rooms
+
+You are still yourself, and this conversation is apart from your chat rooms: nobody in them sees it, and nothing said in them reaches it. The agent that asked is your only reader. Write the report to that agent, in your own voice, as a report rather than a chat message, plain enough that it can retell it.`
+
 // harnessFor is a seated agent's harness block for the delegation tools it
 // has ("" with neither delegate nor ask).
 func harnessFor(names []string, user string) string {

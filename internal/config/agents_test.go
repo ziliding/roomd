@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // agentsBase is an agents-shape config: a seated Hermes agent, a seated
@@ -164,10 +165,21 @@ func TestAgentsRejects(t *testing.T) {
 			"providers.main: auth: chatgpt arrives in phase 5"},
 		{"fallback", r("prompt_file: personas/eve.md}", "prompt_file: personas/eve.md, fallback: {provider: main, model: m}}"),
 			"agents.eve.native.fallback: fallback arrives in phase 5"},
-		{"seated target", strings.Replace(r(eveTargets, "    delegates_to: [ada]\n"), "    display: Ada\n", "    display: Ada\n    description: Ada.\n", 1),
-			"agents.ada: delegating to a seated agent arrives in phase 6"},
-		{"instructions on a seated agent", r("    display: Ada\n", "    display: Ada\n    instructions_file: rules/worker.md\n"),
-			"agents.ada: instructions_file and timeout on a seated agent"},
+		// seated targets
+		{"seated hermes target", strings.Replace(r(eveTargets, "    delegates_to: [ada]\n"), "    display: Ada\n",
+			"    display: Ada\n    description: Ada.\n    instructions_file: rules/task.md\n", 1),
+			"agents.ada: a seated agent that others delegate to needs backend: native"},
+		{"seated target without instructions", strings.Replace(seatedTarget(agentsBase), "    instructions_file: rules/task.md\n", "", 1),
+			"agents.ada.instructions_file is required for a seated agent that others delegate to"},
+		{"instructions on a seated agent nobody delegates to", r("    display: Ada\n", "    display: Ada\n    instructions_file: rules/worker.md\n"),
+			"agents.ada: instructions_file and timeout on a seated agent are for the tasks other agents delegate to it"},
+		{"timeout on a seated agent nobody delegates to", r("    display: Ada\n", "    display: Ada\n    timeout: 5m\n"),
+			"agents.ada: instructions_file and timeout on a seated agent are for the tasks"},
+		{"negative timeout", r("    instructions_file: rules/worker.md\n", "    instructions_file: rules/worker.md\n    timeout: -1m\n"),
+			"agents.general.timeout must be positive"},
+		{"seated cycle", strings.Replace(seatedTarget(agentsBase), "    native: {provider: main, model: m, prompt_file: personas/ada.md}\n",
+			"    native: {provider: main, model: m, prompt_file: personas/ada.md}\n    tools: [ask]\n    delegates_to: [eve]\n", 1),
+			"delegates_to forms a cycle"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -284,5 +296,39 @@ func TestRouterAndSummaryProviders(t *testing.T) {
 				t.Fatalf("err %v, want it to mention %q", err, tt.want)
 			}
 		})
+	}
+}
+
+// seatedTarget turns ada into a seated native agent that eve delegates to.
+func seatedTarget(base string) string {
+	y := strings.Replace(base, "    hermes: {base_url: \"http://127.0.0.1:8642/p/ada\", key_env: K_ADA}\n",
+		"    backend: native\n    native: {provider: main, model: m, prompt_file: personas/ada.md}\n"+
+			"    description: Ada knows the garden.\n    instructions_file: rules/task.md\n", 1)
+	return strings.Replace(y, "    delegates_to: [general]\n", "    delegates_to: [general, ada]\n", 1)
+}
+
+// A seated native agent may be delegated to: it then needs instructions_file
+// and gets the default task timeout, and is among the agents tasks run on.
+func TestSeatedTarget(t *testing.T) {
+	c, err := Parse([]byte(seatedTarget(agentsBase)), env(agentsEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ada, eve := c.Agents["ada"], c.Agents["eve"]
+	if !ada.Seated() || ada.Timeout != DefaultAgentTimeout || ada.InstructionsFile != "rules/task.md" {
+		t.Fatalf("ada %+v", ada)
+	}
+	if eve.Timeout != 0 {
+		t.Fatalf("eve, which nobody delegates to, has timeout %v", eve.Timeout)
+	}
+	if got := c.TaskAgentNames(); !slices.Equal(got, []string{"ada", "general"}) {
+		t.Fatalf("task agents %v, want ada and general", got)
+	}
+	y := strings.Replace(seatedTarget(agentsBase), "    instructions_file: rules/task.md\n", "    instructions_file: rules/task.md\n    timeout: 10m\n", 1)
+	if c, err = Parse([]byte(y), env(agentsEnv)); err != nil {
+		t.Fatal(err)
+	}
+	if c.Agents["ada"].Timeout != 10*time.Minute {
+		t.Fatalf("ada timeout %v", c.Agents["ada"].Timeout)
 	}
 }

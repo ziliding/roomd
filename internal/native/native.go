@@ -6,12 +6,16 @@
 // a Hermes one: Start returns a run id at once, the run goes on in a
 // goroutine, and Status reports it until it ends. A seated agent's runs
 // come from the room; a headless agent's runs are tasks (internal/tasks).
+// A seated agent that other agents delegate to has a second Runner for its
+// tasks (SeatedTask), apart from its room Runner.
 //
 //   - The system message is the prompt (a seated agent's persona), a blank
 //     line, the instructions Start receives (the room's rules for a seated
-//     agent, instructions_file for a headless one) and then one fixed block:
-//     for a headless agent the task block (headless), for a seated agent
-//     with delegate or ask the harness block that explains them. All of it is
+//     agent's room runs, instructions_file for a task run) and then one
+//     fixed block: for a task run the task block (headless), followed for a
+//     seated agent by the part that keeps the task apart from its rooms
+//     (seatedTask); for a seated agent's room runs with delegate or ask the
+//     harness block that explains them. All of it is
 //     fixed per agent and room, as is the tool list, so every call starts
 //     with the same bytes and the endpoint's prefix cache stays warm.
 //   - An agent is offered the delegation tools its config lists (delegate,
@@ -101,6 +105,11 @@ type Options struct {
 	// Headless: the agent has no seat and runs tasks; its system message
 	// ends with the task block instead of the delegation harness.
 	Headless bool
+	// SeatedTask: this Runner runs the tasks delegated to a seated agent.
+	// Its system message ends with the task block and the seated task part
+	// instead of the delegation harness. The caller leaves delegate out of
+	// DelegationTools: a task run has no later turn to receive a notice.
+	SeatedTask bool
 }
 
 // Workspace runs tools that act outside roomd (tools.Set implements it).
@@ -157,7 +166,10 @@ func New(o Options) *Runner {
 				Function: ToolFunction{Name: s.Name, Description: s.Description, Parameters: s.Parameters}})
 		}
 	}
-	if o.Headless {
+	switch {
+	case o.SeatedTask:
+		r.harness = headless + "\n\n" + seatedTask
+	case o.Headless:
 		r.harness = headless
 	}
 	return r

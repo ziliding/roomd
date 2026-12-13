@@ -180,7 +180,7 @@ func loadExample(t *testing.T, path string) (*Config, string) {
 		t.Fatal(err)
 	}
 	files := map[string][]byte{"roomd.yaml": example}
-	for _, f := range []string{"rules/rules.md", "rules/dm.md", "rules/worker.md", "rules/worker-prompt.md"} {
+	for _, f := range []string{"rules/rules.md", "rules/dm.md", "rules/worker.md", "rules/worker-prompt.md", "rules/task.md"} {
 		if files[f], err = os.ReadFile("../../deploy/" + f); err != nil {
 			t.Fatal(err)
 		}
@@ -228,7 +228,7 @@ func TestExampleHeadlessNativeGeneralLoads(t *testing.T) {
 	s := string(raw)
 	start := strings.Index(s, "\n  general:\n")
 	commented := strings.Index(s, "  # general:\n")
-	end := strings.Index(s, "  # A later phase")
+	end := strings.Index(s, "  # A seated native agent can run tasks too")
 	if start < 0 || commented < start || end < commented {
 		t.Fatal("the example no longer has a Hermes general followed by a commented native one")
 	}
@@ -251,6 +251,33 @@ func TestExampleHeadlessNativeGeneralLoads(t *testing.T) {
 	if g == nil || g.Backend != BackendNative || g.Seated() || len(g.WorkspaceTools()) != 4 || g.Exec[0] != "docker" || g.Workdir != "/work" ||
 		!strings.Contains(g.Native.Prompt, "headless helper") {
 		t.Fatalf("general %+v", g)
+	}
+}
+
+// The commented seated cleo in the example loads as a delegation target of
+// eve once uncommented and named in eve's delegates_to.
+func TestExampleSeatedTargetLoads(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/roomd.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	start, end := strings.Index(s, "  # cleo:\n"), strings.Index(s, "\ndelegation:")
+	const eveTargets = "    delegates_to: [general]  "
+	if start < 0 || end < start || !strings.Contains(s, eveTargets) {
+		t.Fatal("the example no longer has a commented cleo before delegation, or eve's delegates_to changed")
+	}
+	block := regexp.MustCompile(`(?m)^  # `).ReplaceAllString(s[start:end], "  ")
+	s = strings.Replace(s[:start]+block+s[end:], eveTargets, "    delegates_to: [general, cleo]", 1)
+	path := filepath.Join(t.TempDir(), "roomd.example.yaml")
+	if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := loadExample(t, path)
+	cleo := c.Agents["cleo"]
+	if cleo == nil || !cleo.Seated() || cleo.Backend != BackendNative || cleo.Timeout != DefaultAgentTimeout ||
+		!strings.Contains(cleo.Instructions, "NEEDS_INPUT") || !slices.Contains(c.TaskAgentNames(), "cleo") {
+		t.Fatalf("cleo %+v", cleo)
 	}
 }
 
