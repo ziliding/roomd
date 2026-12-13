@@ -7,9 +7,7 @@
 //
 // Every model-driven participant is an agent (agents.go): one with a seat
 // is a bot in rooms, one without is headless and runs delegated tasks.
-// Validation enforces the rules of docs/design/agents.md, and refuses a
-// feature that design adds in a later phase with an error naming the
-// phase. The old shape (bots, workers, tasks) is converted to agents
+// Validation enforces the rules of docs/design/agents.md. The old shape (bots, workers, tasks) is converted to agents
 // (legacy.go) and listed in Config.LegacyKeys; a config mixing both shapes
 // is refused. The router and the summary model name a provider; their old
 // inline base_url and key_env are still accepted and listed there too.

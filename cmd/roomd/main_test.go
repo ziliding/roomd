@@ -303,3 +303,87 @@ func TestModelsShareChatGPTAuth(t *testing.T) {
 		t.Fatalf("chat provider gave %T", c)
 	}
 }
+
+// A seated native agent that others delegate to gets a task runner apart
+// from its room runner: the task runner has the seated task block, no
+// delegate, and get_delegate_result and cancel_delegate only beside ask.
+func TestNewTasksBuildsSeatedTaskRunner(t *testing.T) {
+	const y = `
+homeserver: http://127.0.0.1:8008
+user: "@alex:z"
+rooms: ["!a:z"]
+providers:
+  main: {base_url: "http://m/v1", key_env: T}
+agents:
+  eve:
+    display: Eve
+    seat: {mxid: "@eve:z", access_token_env: T}
+    backend: native
+    native: {provider: main, model: m, prompt_file: p.md}
+    tools: [delegate, get_delegate_result, cancel_delegate]
+    delegates_to: [ada]
+  ada:
+    display: Ada
+    description: Ada knows the garden.
+    seat: {mxid: "@ada:z", access_token_env: T}
+    backend: native
+    native: {provider: main, model: m, prompt_file: p.md}
+    instructions_file: task.md
+    tools: [delegate, get_delegate_result, cancel_delegate, ask, read]
+    exec: [env]
+    delegates_to: [general]
+  general:
+    description: General helper.
+    hermes: {base_url: "http://h/p/worker", key_env: T}
+    instructions_file: w.md
+`
+	cfg, err := config.Parse([]byte(y), func(string) (string, bool) { return "tok", true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agents["ada"].Instructions = "Garden tasks."
+	toolNames := func(r *native.Runner) []string {
+		var names []string
+		for _, tool := range r.Tools() {
+			names = append(names, tool.Function.Name)
+		}
+		return names
+	}
+	mgr, err := newTasks(cfg, testModels(), nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mgr.Worker("eve"); ok {
+		t.Fatal("eve, whom nobody delegates to, runs tasks")
+	}
+	w, ok := mgr.Worker("ada")
+	if !ok || w.Display != "Ada" || w.Timeout != config.DefaultAgentTimeout {
+		t.Fatalf("ada worker %+v, %v", w, ok)
+	}
+	task := w.Runner.(*native.Runner)
+	if got := toolNames(task); !reflect.DeepEqual(got, []string{"ask", "get_delegate_result", "cancel_delegate", "read"}) {
+		t.Fatalf("task runner tools %v", got)
+	}
+	sys := task.System(w.Instructions)
+	if !strings.Contains(sys, "Garden tasks.") || !strings.Contains(sys, "NEEDS_INPUT:") || !strings.Contains(sys, "apart from your chat rooms") ||
+		strings.Contains(sys, "<task-notice>") {
+		t.Fatalf("task system %q", sys)
+	}
+	room, err := newRunner(cfg, testModels(), cfg.Agents["ada"], nil, mgr, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := toolNames(room.(*native.Runner)); !reflect.DeepEqual(got, []string{"delegate", "ask", "get_delegate_result", "cancel_delegate", "read"}) {
+		t.Fatalf("room runner tools %v", got)
+	}
+
+	// Without ask, the task runner keeps only the workspace tools.
+	cfg.Agents["ada"].Tools = []string{"delegate", "get_delegate_result", "cancel_delegate", "read"}
+	if mgr, err = newTasks(cfg, testModels(), nil, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = mgr.Worker("ada")
+	if got := toolNames(w.Runner.(*native.Runner)); !reflect.DeepEqual(got, []string{"read"}) {
+		t.Fatalf("task runner tools without ask %v", got)
+	}
+}

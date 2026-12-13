@@ -112,7 +112,7 @@ agents:
     tools: [delegate, get_delegate_result, cancel_delegate]   # the three go together; leave out for an agent that only chats
                                                # add ask to hand over quick work and wait for the report as the tool result
                                                # (her turn stays open while it runs; past background_after it moves to the background)
-    delegates_to: [general]                    # headless agents she may hand work to; required with delegate or ask
+    delegates_to: [general]                    # agents she may hand work to (headless, or seated native); required with delegate or ask
     # max_open_tasks: 3                        # her running tasks from delegate and ask, all targets together (default 3)
   # A headless Hermes agent: a profile with tools and skills and no persona.
   # It is a worker: delegated tasks run on it.
@@ -150,8 +150,28 @@ agents:
   #   # waits for each report. delegation.max_depth bounds the chain.
   #   # tools: [read, write, edit, bash, ask]
   #   # delegates_to: [homelab]
-  # A later phase of docs/design/agents.md adds delegating to a seated agent
-  # (phase 6). roomd refuses it at startup until that phase is done.
+  # A seated native agent can run tasks too: name it in another agent's
+  # delegates_to and give it a description and an instructions_file. Its
+  # tasks run on a second runner with its persona (prompt_file), then
+  # instructions_file in place of the room's rules, then the task block.
+  # They are invisible in the room, in task sessions apart from its room
+  # sessions, with no group memory; delegate is left out of its tools there.
+  # Only backend: native; a Hermes profile shares its memory across sessions.
+  # To try it, uncomment cleo and set eve's delegates_to: [general, cleo].
+  # cleo:
+  #   display: Cleo
+  #   blurb: "One-line character description"
+  #   description: "Cleo, who knows the garden: plants, seasons, what to sow when."   # what eve's model reads to choose her
+  #   seat:
+  #     mxid: "@cleo:example.com"
+  #     access_token_env: ROOMD_CLEO_TOKEN
+  #   backend: native
+  #   native:
+  #     provider: main
+  #     model: "<model id>"
+  #     prompt_file: personas/cleo.md          # her persona, in her rooms and in her tasks
+  #   instructions_file: rules/task.md         # required for a seated agent others delegate to; replaces the room's rules in a task
+  #   # timeout: 30m                           # the task's run (default 30m)
 
 delegation:                                    # applies to every delegated task
   poll_every: 5s

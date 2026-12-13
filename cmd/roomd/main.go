@@ -236,19 +236,24 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 const nativeSessionTTL = 30 * 24 * time.Hour
 
 // newTasks returns the manager of delegated tasks, with one runner per
-// headless agent: a Hermes client, or a native runner with the agent's
-// workspace tools (and ask, when it has it). It exists even with no
-// headless agents, so tasks left running by a removed one still end (lost)
-// with a notice.
+// agent tasks run on: for a headless agent a Hermes client, or a native
+// runner with the agent's workspace tools (and ask, when it has it); for a
+// seated agent that others delegate to, a native runner of its own, apart
+// from the one that writes its room replies. It exists even with no such
+// agents, so tasks left running by a removed one still end (lost) with a
+// notice.
 func newTasks(cfg *config.Config, mods *models, store *transcript.Store, log *slog.Logger) (*tasks.Manager, error) {
 	d := cfg.Delegation
 	mgr := tasks.New(tasks.Options{Store: store, PollEvery: d.PollEvery,
 		InlineChars: d.ResultInlineChars, MaxChars: d.ResultMaxChars, MaxDepth: d.MaxDepth, Log: log})
-	for _, name := range cfg.HeadlessNames() {
+	for _, name := range cfg.TaskAgentNames() {
 		a := cfg.Agents[name]
 		w := tasks.Worker{Name: name, Description: a.Description, Instructions: a.Instructions, Timeout: a.Timeout}
+		if a.Seated() {
+			w.Display = a.Display
+		}
 		if a.Backend == config.BackendNative {
-			r, err := newNative(cfg, mods, a, a.Timeout, store, mgr, log)
+			r, err := newNative(cfg, mods, a, true, store, mgr, log)
 			if err != nil {
 				return nil, err
 			}
@@ -267,13 +272,16 @@ func newRunner(cfg *config.Config, mods *models, a *config.Agent, store *transcr
 	if a.Backend != config.BackendNative {
 		return hermes.New(a.Hermes.BaseURL, a.Hermes.Key, a.Hermes.Model), nil
 	}
-	return newNative(cfg, mods, a, cfg.HermesTimeout, store, mgr, log)
+	return newNative(cfg, mods, a, false, store, mgr, log)
 }
 
 // newNative returns a native agent's runner, with the delegation tools its
-// config lists (they call mgr). maxTimeout caps a bash call: the agent's
-// own timeout for a headless agent, hermes_timeout for a seated one.
-func newNative(cfg *config.Config, mods *models, a *config.Agent, maxTimeout time.Duration, store *transcript.Store,
+// config lists (they call mgr). A runner for tasks (forTasks) caps a bash
+// call at the agent's timeout, and a seated agent's leaves out delegate,
+// and get_delegate_result and cancel_delegate without ask: a task run has
+// no later turn to receive a notice. A room runner caps bash at
+// hermes_timeout.
+func newNative(cfg *config.Config, mods *models, a *config.Agent, forTasks bool, store *transcript.Store,
 	mgr *tasks.Manager, log *slog.Logger) (*native.Runner, error) {
 	n := a.Native
 	c, err := mods.model(n.P, n.Model, n.Temperature, n.MaxTokens)
@@ -291,17 +299,28 @@ func newNative(cfg *config.Config, mods *models, a *config.Agent, maxTimeout tim
 	for _, name := range a.DelegatesTo {
 		delegates = append(delegates, native.AgentInfo{Name: name, Description: cfg.Agents[name].Description})
 	}
+	seatedTask := forTasks && a.Seated()
 	var delegation []string
 	for _, t := range a.Tools {
-		if slices.Contains(config.DelegationTools, t) {
+		switch {
+		case !slices.Contains(config.DelegationTools, t):
+		case seatedTask && (t == config.ToolDelegate || !a.Has(config.ToolAsk)):
+		default:
 			delegation = append(delegation, t)
 		}
 	}
+	maxTimeout, lg := cfg.HermesTimeout, log.With("bot", a.Name)
+	if forTasks {
+		maxTimeout = a.Timeout
+	}
+	if seatedTask {
+		lg = lg.With("runs", "tasks")
+	}
 	o := native.Options{
 		Client: c, History: store, Persona: n.Prompt, Vision: n.Vision,
-		MaxMessages: n.History.MaxMessages, DropTo: n.History.DropTo, Log: log.With("bot", a.Name),
+		MaxMessages: n.History.MaxMessages, DropTo: n.History.DropTo, Log: lg,
 		Bot: a.Name, UserName: cfg.UserDisplay, DelegationTools: delegation, Delegates: delegates,
-		MaxToolRounds: n.MaxToolRounds, MaxOpenTasks: a.MaxOpenTasks, Headless: !a.Seated(),
+		MaxToolRounds: n.MaxToolRounds, MaxOpenTasks: a.MaxOpenTasks, Headless: !a.Seated(), SeatedTask: seatedTask,
 	}
 	if len(delegation) > 0 {
 		o.Tasks = mgr
