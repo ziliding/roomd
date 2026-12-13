@@ -180,7 +180,7 @@ func loadExample(t *testing.T, path string) (*Config, string) {
 		t.Fatal(err)
 	}
 	files := map[string][]byte{"roomd.yaml": example}
-	for _, f := range []string{"rules/rules.md", "rules/dm.md", "rules/worker.md"} {
+	for _, f := range []string{"rules/rules.md", "rules/dm.md", "rules/worker.md", "rules/worker-prompt.md"} {
 		if files[f], err = os.ReadFile("../../deploy/" + f); err != nil {
 			t.Fatal(err)
 		}
@@ -215,6 +215,42 @@ func TestShippedExampleConfigLoads(t *testing.T) {
 	}
 	if c.StateDB != filepath.Join(dir, "roomd.db") {
 		t.Fatalf("state_db not resolved relative to config: %s", c.StateDB)
+	}
+}
+
+// The commented headless native general in the example loads in place of
+// the Hermes one.
+func TestExampleHeadlessNativeGeneralLoads(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/roomd.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	start := strings.Index(s, "\n  general:\n")
+	commented := strings.Index(s, "  # general:\n")
+	end := strings.Index(s, "  # Later phases")
+	if start < 0 || commented < start || end < commented {
+		t.Fatal("the example no longer has a Hermes general followed by a commented native one")
+	}
+	var native []string
+	for _, line := range strings.Split(s[commented:end], "\n") {
+		if strings.HasPrefix(line, "  # ") && !strings.HasPrefix(line, "  # The same worker") {
+			line = "  " + strings.TrimPrefix(line, "  # ")
+		}
+		native = append(native, line)
+	}
+	// Keep the Hermes general's leading comment out of the way: cut from its
+	// key to the commented block.
+	edited := s[:start+1] + strings.Join(native, "\n") + s[end:]
+	path := filepath.Join(t.TempDir(), "roomd.example.yaml")
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := loadExample(t, path)
+	g := c.Agents["general"]
+	if g == nil || g.Backend != BackendNative || g.Seated() || len(g.WorkspaceTools()) != 4 || g.Exec[0] != "docker" || g.Workdir != "/work" ||
+		!strings.Contains(g.Native.Prompt, "headless helper") {
+		t.Fatalf("general %+v", g)
 	}
 }
 

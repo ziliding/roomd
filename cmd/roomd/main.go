@@ -30,6 +30,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/roster"
 	"github.com/ziliding/hermes-roomd/internal/router"
 	"github.com/ziliding/hermes-roomd/internal/tasks"
+	"github.com/ziliding/hermes-roomd/internal/tools"
 	"github.com/ziliding/hermes-roomd/internal/tracing"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 	"github.com/ziliding/hermes-roomd/internal/turns"
@@ -106,7 +107,10 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	defer store.Close()
 
 	keys := cfg.SeatedNames()
-	mgr := newTasks(cfg, store, log)
+	mgr, err := newTasks(cfg, store, log)
+	if err != nil {
+		return err
+	}
 	runnerFor := map[string]agent.Backend{}
 	senders := map[string]*matrixio.Sender{}
 	for _, k := range keys {
@@ -125,7 +129,9 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 			}
 		}
 		senders[k] = s
-		runnerFor[k] = newRunner(cfg, b, store, mgr, log)
+		if runnerFor[k], err = newRunner(cfg, b, store, mgr, log); err != nil {
+			return err
+		}
 	}
 	if n, err := store.PruneNative(ctx, time.Now().Add(-nativeSessionTTL)); err != nil {
 		log.Warn("pruning idle native sessions", "err", err)
@@ -221,27 +227,44 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 // nativeSessionTTL: a native session idle this long is deleted at startup.
 const nativeSessionTTL = 30 * 24 * time.Hour
 
-// newTasks returns the manager of delegated tasks, with one Hermes client
-// per headless agent (config validation allows only Hermes ones until phase
-// 3). It exists even with no headless agents, so tasks left running by a
-// removed one still end (lost) with a notice.
-func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) *tasks.Manager {
+// newTasks returns the manager of delegated tasks, with one runner per
+// headless agent: a Hermes client, or a native runner with the agent's
+// workspace tools. It exists even with no headless agents, so tasks left
+// running by a removed one still end (lost) with a notice.
+func newTasks(cfg *config.Config, store *transcript.Store, log *slog.Logger) (*tasks.Manager, error) {
 	workers := map[string]tasks.Worker{}
 	for _, name := range cfg.HeadlessNames() {
 		a := cfg.Agents[name]
-		workers[name] = tasks.Worker{Name: name, Description: a.Description, Instructions: a.Instructions,
-			Timeout: a.Timeout, Runner: hermes.New(a.Hermes.BaseURL, a.Hermes.Key, a.Hermes.Model)}
+		w := tasks.Worker{Name: name, Description: a.Description, Instructions: a.Instructions, Timeout: a.Timeout}
+		if a.Backend == config.BackendNative {
+			r, err := newNative(cfg, a, a.Timeout, store, nil, log)
+			if err != nil {
+				return nil, err
+			}
+			w.Runner = r
+		} else {
+			w.Runner = hermes.New(a.Hermes.BaseURL, a.Hermes.Key, a.Hermes.Model)
+		}
+		workers[name] = w
 	}
 	d := cfg.Delegation
 	return tasks.New(tasks.Options{Store: store, Workers: workers, PollEvery: d.PollEvery,
-		InlineChars: d.ResultInlineChars, MaxChars: d.ResultMaxChars, Log: log})
+		InlineChars: d.ResultInlineChars, MaxChars: d.ResultMaxChars, Log: log}), nil
 }
 
 // newRunner returns the backend that writes a seated agent's replies.
-func newRunner(cfg *config.Config, a *config.Agent, store *transcript.Store, mgr *tasks.Manager, log *slog.Logger) agent.Backend {
+func newRunner(cfg *config.Config, a *config.Agent, store *transcript.Store, mgr *tasks.Manager, log *slog.Logger) (agent.Backend, error) {
 	if a.Backend != config.BackendNative {
-		return hermes.New(a.Hermes.BaseURL, a.Hermes.Key, a.Hermes.Model)
+		return hermes.New(a.Hermes.BaseURL, a.Hermes.Key, a.Hermes.Model), nil
 	}
+	return newNative(cfg, a, cfg.HermesTimeout, store, mgr, log)
+}
+
+// newNative returns a native agent's runner: seated (mgr set, for its
+// delegation tools) or headless (mgr nil). maxTimeout caps a bash call: the
+// agent's own timeout for a headless agent, hermes_timeout for a seated one.
+func newNative(cfg *config.Config, a *config.Agent, maxTimeout time.Duration, store *transcript.Store, mgr *tasks.Manager,
+	log *slog.Logger) (*native.Runner, error) {
 	n := a.Native
 	c := native.NewClient(n.P.BaseURL, n.P.Key, n.Model)
 	c.Temperature, c.MaxTokens = n.Temperature, n.MaxTokens
@@ -251,12 +274,24 @@ func newRunner(cfg *config.Config, a *config.Agent, store *transcript.Store, mgr
 			workers = append(workers, native.WorkerInfo{Name: name, Description: cfg.Agents[name].Description})
 		}
 	}
-	return native.New(native.Options{
+	o := native.Options{
 		Client: c, History: store, Persona: n.Prompt, Vision: n.Vision,
 		MaxMessages: n.History.MaxMessages, DropTo: n.History.DropTo, Log: log.With("bot", a.Name),
-		Bot: a.Name, UserName: cfg.UserDisplay, Workers: workers, Tasks: mgr,
-		MaxToolRounds: n.MaxToolRounds, MaxOpenTasks: a.MaxOpenTasks,
-	})
+		Bot: a.Name, UserName: cfg.UserDisplay, Workers: workers,
+		MaxToolRounds: n.MaxToolRounds, MaxOpenTasks: a.MaxOpenTasks, Headless: !a.Seated(),
+	}
+	if mgr != nil {
+		o.Tasks = mgr
+	}
+	if ws := a.WorkspaceTools(); len(ws) > 0 {
+		set, err := tools.New(tools.Options{Tools: ws, Exec: a.Exec, Workdir: a.Workdir,
+			MaxTimeout: maxTimeout, OutputMaxChars: a.OutputMaxChars})
+		if err != nil {
+			return nil, fmt.Errorf("agents.%s: %w", a.Name, err)
+		}
+		o.Workspace = set
+	}
+	return native.New(o), nil
 }
 
 // buildRooms builds each room's cast, rules, turn engine and memory from the

@@ -17,6 +17,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/hermes"
 	"github.com/ziliding/hermes-roomd/internal/media"
 	"github.com/ziliding/hermes-roomd/internal/memory"
+	"github.com/ziliding/hermes-roomd/internal/native"
 	"github.com/ziliding/hermes-roomd/internal/room"
 	"github.com/ziliding/hermes-roomd/internal/router"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
@@ -203,3 +204,63 @@ func retainersRunOnce(ctx context.Context, rs []*memory.Retainer) {
 }
 
 func (nopPoster) Download(context.Context, string, string, int64) ([]byte, error) { return nil, nil }
+
+// newTasks gives a headless native agent a native runner with its
+// workspace tools, beside a headless Hermes agent.
+func TestNewTasksBuildsHeadlessNativeAgents(t *testing.T) {
+	const y = `
+homeserver: http://127.0.0.1:8008
+user: "@alex:z"
+rooms: ["!a:z"]
+providers:
+  main: {base_url: "http://m/v1", key_env: T}
+agents:
+  eve:
+    display: Eve
+    seat: {mxid: "@eve:z", access_token_env: T}
+    backend: native
+    native: {provider: main, model: m, prompt_file: p.md}
+    tools: [delegate, get_delegate_result, cancel_delegate]
+    delegates_to: [general, homelab]
+  general:
+    description: General helper.
+    backend: native
+    native: {provider: main, model: m, prompt_file: p.md}
+    instructions_file: w.md
+    tools: [read, bash]
+    exec: [env]
+    workdir: /tmp
+  homelab:
+    description: Homelab.
+    hermes: {base_url: "http://h/p/worker", key_env: T}
+    instructions_file: w.md
+`
+	cfg, err := config.Parse([]byte(y), func(string) (string, bool) { return "tok", true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := newTasks(cfg, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, _ := mgr.Worker("general")
+	r, ok := gen.Runner.(*native.Runner)
+	if !ok {
+		t.Fatalf("general runs on %T, want *native.Runner", gen.Runner)
+	}
+	var names []string
+	for _, tool := range r.Tools() {
+		names = append(names, tool.Function.Name)
+	}
+	if !reflect.DeepEqual(names, []string{"read", "bash"}) || !strings.Contains(r.System(gen.Instructions), "NEEDS_INPUT: <one concrete question>") {
+		t.Fatalf("tools %v, system %q", names, r.System(gen.Instructions))
+	}
+	if hl, _ := mgr.Worker("homelab"); reflect.TypeOf(hl.Runner) != reflect.TypeOf(&hermes.Client{}) {
+		t.Fatalf("homelab runs on %T", hl.Runner)
+	}
+
+	cfg.Agents["general"].Exec = []string{"roomd-no-such-program"}
+	if _, err := newTasks(cfg, nil, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "agents.general") {
+		t.Fatalf("a missing exec program: %v", err)
+	}
+}

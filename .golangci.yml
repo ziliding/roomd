@@ -12,7 +12,8 @@ linters:
       # The package layers of docs/design/agents.md: the agent runtime
       # (agent, the backends, tools, tasks) knows nothing of Matrix or of
       # how a room picks speakers, the two backends know nothing of each
-      # other, and agent is the contract that depends on no other layer.
+      # other, agent is the contract that depends on no other layer, and
+      # tools runs commands knowing only that contract.
       rules:
         runtime:
           files:
@@ -46,6 +47,15 @@ linters:
           deny:
             - pkg: github.com/ziliding/hermes-roomd/internal/native
               desc: backends share types through internal/agent, not each other
+        tools:
+          list-mode: lax
+          files:
+            - "**/internal/tools/**"
+          allow:
+            - github.com/ziliding/hermes-roomd/internal/agent
+          deny:
+            - pkg: github.com/ziliding/hermes-roomd/internal
+              desc: tools imports nothing from roomd but agent
         agent:
           list-mode: lax
           files:

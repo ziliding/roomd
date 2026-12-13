@@ -109,7 +109,13 @@ func TestAgentsRejects(t *testing.T) {
 		{"hermes agent without block", r(genHermes, "    backend: hermes\n"), "agents.general.hermes is required"},
 		{"unknown backend", r("    backend: native\n", "    backend: pi\n"), `backend "pi" must be hermes or native`},
 		{"workspace tool without exec", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, bash]\n"), "bash need exec"},
-		{"exec without workspace tools", r(eveTargets, eveTargets+"    exec: [env]\n"), "exec and workdir are for the workspace tools"},
+		{"exec without workspace tools", r(eveTargets, eveTargets+"    exec: [env]\n"), "exec, workdir and output_max_chars are for the workspace tools"},
+		{"workdir without workspace tools", r(eveTargets, eveTargets+"    workdir: /work\n"), "exec, workdir and output_max_chars are for the workspace tools"},
+		{"relative workdir", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, bash]\n    exec: [env]\n    workdir: work\n"),
+			`workdir "work" must be an absolute path`},
+		{"empty exec program", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, bash]\n    exec: [\"\"]\n"), "the first element is the program"},
+		{"tiny output_max_chars", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, bash]\n    exec: [env]\n    output_max_chars: 10\n"),
+			"output_max_chars must be at least 1000"},
 		// providers
 		{"undefined provider", r("provider: main", "provider: other"), `native.provider "other" is not defined`},
 		{"provider without key", r(", key_env: K_MAIN}", "}"), "providers.main.key_env is required"},
@@ -128,10 +134,8 @@ func TestAgentsRejects(t *testing.T) {
 		{"old tasks key in agents shape", agentsBase + "tasks: {poll_every: 2s}\n", "mixes the old shape (tasks) with the agents shape (providers, agents)"},
 		{"old bots key in agents shape", agentsBase + "bots: {}\n", "mixes the old shape (bots)"},
 		// later phases
-		{"headless native agent", r(genHermes, "    backend: native\n    native: {provider: main, model: m, prompt_file: p.md}\n"),
-			"agents.general: a native agent without a seat arrives in phase 3"},
-		{"workspace tool", r(eveTools, "    tools: [delegate, get_delegate_result, cancel_delegate, read]\n    exec: [env]\n"),
-			"the workspace tools (read) arrives in phase 3"},
+		{"headless native workspace tool without exec", r(genHermes, "    backend: native\n    native: {provider: main, model: m, prompt_file: p.md}\n    tools: [read, bash]\n"),
+			"agents.general.tools: read, bash need exec"},
 		{"ask", r(eveTools, "    tools: [ask]\n"), "agents.eve.tools: ask arrives in phase 4"},
 		{"responses api", r("  main: {", "  main: {api: responses, "), "providers.main: api: responses arrives in phase 5"},
 		{"chatgpt auth", r("  main: {base_url: \"https://api.example.com/v1\", key_env: K_MAIN}", "  main: {api: responses, auth: chatgpt, token_file: t.json}"),
@@ -150,6 +154,29 @@ func TestAgentsRejects(t *testing.T) {
 				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// A headless native agent with workspace tools loads, with the defaults
+// of a headless agent; a seated agent may have workspace tools too.
+func TestHeadlessNativeAgent(t *testing.T) {
+	yaml := strings.Replace(agentsBase, "    backend: hermes\n    hermes: {base_url: \"http://127.0.0.1:8642/p/worker\", key_env: K_WORKER}\n",
+		"    backend: native\n    native: {provider: main, model: m, prompt_file: rules/worker-prompt.md}\n"+
+			"    tools: [read, write, edit, bash]\n    exec: [docker, exec, -i, roomd-sandbox]\n    workdir: /work\n", 1)
+	yaml = strings.Replace(yaml, "    tools: [delegate, get_delegate_result, cancel_delegate]\n",
+		"    tools: [delegate, get_delegate_result, cancel_delegate, read]\n    exec: [env]\n    output_max_chars: 4000\n", 1)
+	c, err := Parse([]byte(yaml), env(agentsEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, eve := c.Agents["general"], c.Agents["eve"]
+	if gen.Seated() || gen.Backend != BackendNative || gen.Native.MaxToolRounds != DefaultHeadlessMaxToolRounds ||
+		gen.OutputMaxChars != DefaultOutputMaxChars || gen.Timeout != DefaultAgentTimeout || gen.Workdir != "/work" ||
+		!slices.Equal(gen.WorkspaceTools(), []string{"read", "write", "edit", "bash"}) {
+		t.Fatalf("general %+v native %+v", gen, gen.Native)
+	}
+	if eve.Native.MaxToolRounds != DefaultMaxToolRounds || eve.OutputMaxChars != 4000 || !slices.Equal(eve.WorkspaceTools(), []string{"read"}) {
+		t.Fatalf("eve %+v", eve)
 	}
 }
 

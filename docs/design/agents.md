@@ -1,7 +1,7 @@
 # Agents: one kind of bot, with or without a room seat
 
-Status: phases 1 (`internal/agent`, the depguard rules) and 2 (one config
-shape) are done. It builds on
+Status: phases 1 (`internal/agent`, the depguard rules), 2 (one config
+shape) and 3 (headless native agents, `internal/tools`) are done. It builds on
 `docs/design/native-backend.md` (phases 1 to 4 done) and replaces its
 `workers` block and its v1 non-goal "Replacing Hermes for the workers".
 
@@ -436,6 +436,43 @@ without a seat as a delegation target. Tests run the tools with `exec: [env]`
 (the command runs locally) in a temporary directory, and a full task
 against the fake model server. Done when a delegated task runs
 end to end on a native `general` beside the Hermes one.
+
+Done, with these decisions beyond the text above:
+
+- `internal/tools` imports only `agent` from roomd (a depguard rule). It
+  describes its tools with `agent.ToolSpec`; `native` takes them through
+  its own `Workspace` interface, so `native` does not import `tools`.
+- Every command is `exec… sh -c <script>`, the script starting with
+  `cd -- '<workdir>' || exit 1`. Paths are single-quoted into the script;
+  `write` and `edit` send content on stdin. `bash` runs in its own process
+  group, killed as a whole when its timeout passes.
+- `workdir` is optional and must be absolute (it is a path where `exec`
+  runs, not relative to the config file). `output_max_chars` is an agent
+  key beside `exec` and `workdir`, default 16000, at least 1000; all three
+  are refused without a workspace tool. roomd checks at startup that
+  `exec`'s program is on its PATH.
+- `read` does not keep head and tail: it returns whole lines up to the
+  `output_max_chars` budget and names the `offset` that continues, since
+  a cut in the middle of a file is useless for reading. A file with a NUL
+  byte in its first 8000 bytes is refused as binary; files over 16 MiB are
+  refused by `read` and `edit`.
+- `bash`'s `timeout` is in seconds. Its cap is the agent's `timeout` for a
+  headless agent and `hermes_timeout` for a seated one. A non-zero exit
+  code or a timeout is a result; a tool call that did nothing (bad
+  arguments, a missing file, an edit without exactly one match) returns
+  `{"error": …}` to the model, as the delegation tools do.
+- `max_tool_rounds` defaults to 40 for a headless agent (4 with a seat).
+- A seated native agent may list workspace tools; they get no text in its
+  system message.
+- The task block is one text for every headless agent, whatever tools it
+  has. It lives in `internal/native` (`headless`).
+- Native run ids carry the runner's start time (`native-<boot>-<n>`), so
+  after a restart a task that followed an old run gets "run not found" and
+  ends `lost`, and can never follow a new run with the same number.
+- `deploy/rules/worker-prompt.md` is a committed generic `prompt_file` for
+  a headless worker; `deploy/rules/worker.md` serves as its
+  `instructions_file`, as for the Hermes worker.
+- No pi code or text was copied, so no licence notice is needed.
 
 **4. Sessions and `ask`.** The `sessions` table, `session` on both tools,
 `ask`, `max_depth`, the cycle check. Tests: a continued session keeps its

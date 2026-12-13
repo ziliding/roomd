@@ -96,12 +96,13 @@ agents:
       # history:                               # at max_messages, drop the oldest down to drop_to
       #   max_messages: 60
       #   drop_to: 30
-      # max_tool_rounds: 4                     # model calls per turn, tool rounds included
+      # max_tool_rounds: 4                     # model calls per turn, tool rounds included (default 4 with a seat)
       # fallback: {provider: main, model: "<model id>"}   # phase 5: used once when a call is rate-limited; roomd refuses it until then
     tools: [delegate, get_delegate_result, cancel_delegate]   # the three go together; leave out for an agent that only chats
     delegates_to: [general]                    # headless agents she may hand work to; required with delegate
     # max_open_tasks: 3                        # her running tasks, all targets together (default 3 with delegate)
   # A headless Hermes agent: a profile with tools and skills and no persona.
+  # It is a worker: delegated tasks run on it.
   general:
     description: "General helper: look things up, read files, run commands, check services."   # required when named in a delegates_to; the delegating model reads it
     backend: hermes
@@ -111,10 +112,29 @@ agents:
       # model: ""
     instructions_file: rules/worker.md         # required without a seat; relative to this file; sent as each task's instructions
     # timeout: 30m                             # then the run is stopped and the task fails (default 30m)
-  # Later phases of docs/design/agents.md add native agents without a seat
-  # (phase 3: backend native, tools read/write/edit/bash, exec, workdir),
-  # the ask tool (phase 4) and delegating to a seated agent (phase 6).
-  # roomd refuses each of them at startup until its phase is done.
+  # The same worker as a headless native agent: roomd runs its tool loop,
+  # with prompt_file, then instructions_file, then a fixed block on how a
+  # task works as the system message. To switch, comment out the Hermes
+  # general above and uncomment this one.
+  # general:
+  #   description: "General helper: look things up, read and change files, run commands."
+  #   backend: native
+  #   native:
+  #     provider: main
+  #     model: "<model id>"
+  #     prompt_file: rules/worker-prompt.md    # start of the system message; relative to this file
+  #     # max_tool_rounds: 40                  # model calls per task run (default 40 without a seat)
+  #     # history: {max_messages: 60, drop_to: 30}   # the session a follow_up_of continues
+  #   instructions_file: rules/worker.md
+  #   tools: [read, write, edit, bash]         # the workspace tools; each needs exec
+  #   exec: [docker, exec, -i, roomd-sandbox]  # argv prefix of every tool call; roomd appends: sh -c <script>
+  #                                            # e.g. [sudo, -u, worker, --]; [env] runs as roomd itself (tests only)
+  #   workdir: /work                           # absolute path where exec runs; every call starts here
+  #   # output_max_chars: 16000                # longer tool output keeps its start and end
+  #   # timeout: 30m                           # the task's run, and the most a bash call may take
+  # Later phases of docs/design/agents.md add the ask tool (phase 4) and
+  # delegating to a seated agent (phase 6). roomd refuses each of them at
+  # startup until its phase is done.
 
 delegation:                                    # applies to every delegated task
   poll_every: 5s

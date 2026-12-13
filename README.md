@@ -245,10 +245,12 @@ delta, memory block and commands.
 
 #### Delegating work to headless agents
 
-A native bot never runs tools itself. A bot with `tools: [delegate,
-get_delegate_result, cancel_delegate]` hands work to the agents named in
-its `delegates_to`. Each of those is a **worker**: an agent without a seat,
-today a Hermes profile with tools and skills and no persona:
+A bot with `tools: [delegate, get_delegate_result, cancel_delegate]` hands
+work to the agents named in its `delegates_to`. Each of those is a
+**worker**: an agent without a seat. A worker is either a Hermes profile
+with tools and skills and no persona (`backend: hermes`), or a headless
+native agent that roomd runs itself (see
+[Headless native agents](#headless-native-agents)):
 
 - `delegate` starts a task and returns its id at once; the bot answers and
   the room goes on while the worker runs. The worker gets the task text and
@@ -272,7 +274,71 @@ today a Hermes profile with tools and skills and no persona:
   delegate a task twice or take on another bot's.
 - Tasks live in `state_db`. After a restart roomd polls the running ones
   again; a task whose run the worker no longer knows, or whose worker was
-  removed from the config, ends as `lost`, with a notice.
+  removed from the config, ends as `lost`, with a notice. A headless native
+  agent's run lives in roomd's process, so its running tasks always end
+  `lost` after a restart.
+
+#### Headless native agents
+
+A native agent without a seat runs tasks in roomd's own tool loop, with a
+prompt you write in full. Its tools are the **workspace tools**, modelled on
+pi's:
+
+| Tool | Does |
+|---|---|
+| `read` | Returns lines `offset` to `offset+limit-1` of a file (default and most: 2000 lines), numbered, with the file's line count; it stops early at `output_max_chars` and names the offset that continues. |
+| `write` | Writes a whole file, creating its parent directories. |
+| `edit` | Replaces `old` with `new` in a file; `old` must occur exactly once, otherwise the error names the number of matches. |
+| `bash` | Runs a command with `sh -c`; returns the exit code, stdout and stderr. `timeout` in seconds defaults to 120 and is capped by the agent's `timeout`. |
+
+- **Every call runs through `exec`.** roomd appends `sh -c <script>` to the
+  agent's `exec` argv prefix and runs that, so the command runs wherever the
+  prefix puts it: `[docker, exec, -i, roomd-sandbox]` (a container), `[sudo,
+  -u, worker, --]` (another user), a `bwrap` line. `exec` is required with
+  any workspace tool, because roomd's own user can read the deployment's
+  tokens and keys. `[env]` runs commands as roomd itself, for tests only.
+  Prefixes that re-parse their arguments as one shell line (`ssh`) are not
+  supported. roomd checks at startup that the prefix's program exists.
+- Every script starts with `cd` to `workdir` (an absolute path where `exec`
+  runs the command); relative paths in tool calls are relative to it.
+- Output over `output_max_chars` (default 16000) keeps its first and last
+  part, with a line saying how many characters were cut. A tool result is
+  the only place a command's output reaches the model.
+- The system message is `native.prompt_file`, a blank line,
+  `instructions_file`, a blank line, and a fixed block in roomd that says
+  how a task works: the final message is the report the delegating agent
+  receives; a decision only the requester can make ends the report with
+  one `NEEDS_INPUT: <question>` line; long output is cut, so files are read
+  in parts. It is the same bytes on every call.
+- A run makes at most `native.max_tool_rounds` model calls (default 40 for
+  a headless agent). A run that reaches the limit with text completes with
+  a note that the report is unfinished.
+- The session history is kept in `state_db` under the task's session, so a
+  follow-up (`follow_up_of`) continues with the earlier task, tool calls and
+  report in context. It is cut like a seated session's history
+  (`native.history`), always keeping the newest task whole.
+- A seated native agent may list workspace tools too. Their output then
+  enters its own context, which is how a persona drowns in tool output;
+  keep seated agents to the delegation tools unless that is what you want.
+
+To try one, give the agent a sandbox and a prompt (paths relative to the
+config file):
+
+```yaml
+agents:
+  general:
+    description: "General helper: look things up, read and change files, run commands."
+    backend: native
+    native: {provider: main, model: "<model id>", prompt_file: rules/worker-prompt.md}
+    instructions_file: rules/worker.md
+    tools: [read, write, edit, bash]
+    exec: [docker, exec, -i, roomd-sandbox]
+    workdir: /work
+```
+
+with a long-running container, for example `docker run -d --name
+roomd-sandbox -v /srv/roomd-work:/work <image with sh and your tools> sleep
+infinity`. The user that runs roomd needs to be able to run `docker exec`.
 
 The design, the probe results behind the tool prompt, and what comes next
 are in [docs/design/native-backend.md](docs/design/native-backend.md).
@@ -385,7 +451,10 @@ roomd.turn            one bot turn: room, bot, trigger (user, bot, check-in, not
 
 task                  a delegated task: its own root span, linked to the delegate tool span;
 ├─ worker.poll        events: one per run status seen
-└─ hermes.run         the worker's run (its tool calls stay in Hermes; join them by session.id)
+├─ hermes.run         a Hermes worker's run (its tool calls stay in Hermes; join them by session.id)
+└─ native.run         a headless native agent's run
+   ├─ llm             one model call
+   └─ tool            one workspace tool call: name, arguments, result
 ```
 
 - **Spans hold conversations.** Inputs and outputs are the full text the
@@ -498,16 +567,24 @@ deploy/roomd.service        systemd user unit
   - `native.*` for backend `native`: `provider`, `model`, `prompt_file`
     (the persona), `temperature`, `max_tokens`, `vision`,
     `history.max_messages`, `history.drop_to`, `max_tool_rounds` (model
-    calls per turn, default 4). `fallback` is refused until phase 5.
-  - `tools`: the roomd tools a native agent gets. Today that is `delegate`,
+    calls per run, default 4 for a seated agent and 40 for a headless one).
+    For a headless agent `prompt_file` is the start of its system message
+    (see [Headless native agents](#headless-native-agents)). `fallback` is
+    refused until phase 5.
+  - `tools`: the roomd tools a native agent gets. `delegate`,
     `get_delegate_result` and `cancel_delegate`, listed together, on a
-    seated agent; leave `tools` out for a bot that only chats. `ask` (phase
-    4) and the workspace tools `read`, `write`, `edit`, `bash` with `exec`
-    and `workdir` (phase 3) are refused until their phase. A hermes agent
-    has no `tools`: Hermes runs its own.
+    seated agent; the workspace tools `read`, `write`, `edit` and `bash` on
+    any native agent. Leave `tools` out for a bot that only chats. `ask` is
+    refused until phase 4. A hermes agent has no `tools`: Hermes runs its
+    own.
+  - `exec`, `workdir`, `output_max_chars` with any workspace tool: the argv
+    prefix every tool call runs through (required), the absolute path each
+    call starts in (optional), and the most characters of output a tool
+    result carries (default 16000, at least 1000). See
+    [Headless native agents](#headless-native-agents).
   - `delegates_to`: the agents `delegate` may name, required exactly when
-    the agent has `delegate`. Today each one is a headless Hermes agent.
-    The `delegates_to` edges may not form a cycle.
+    the agent has `delegate`. Each one is a headless agent, Hermes or
+    native. The `delegates_to` edges may not form a cycle.
   - `max_open_tasks`: running tasks per bot, all targets together (default
     3 with `delegate`).
   - `instructions_file` and `timeout` for a headless agent: the file sent
@@ -598,6 +675,8 @@ roomd refuses to start on:
 
 - unknown keys, missing env vars, rules files, prompt files or
   instructions files;
+- an agent with workspace tools whose `exec` program is not on roomd's
+  PATH (checked when roomd starts, not by `--check`);
 - an agent config that breaks a rule under `agents.<name>` above, a
   `delegates_to` cycle (the error names its agents), or a feature of a later
   phase of docs/design/agents.md (the error names the phase);
@@ -788,6 +867,7 @@ internal/media        inline images and MEDIA: tags out of replies; long-text sp
 internal/agent        the backend contract: Run, Reply, Image, Backend, the error sentinels
 internal/hermes       backend hermes: Runs API client (start, poll, steer, stop); hermestest is a fake server
 internal/native       backend native: model client, system message, session history, the tool loop; nativetest is a fake endpoint
+internal/tools        workspace tools (read, write, edit, bash), each call run through an exec prefix
 internal/tasks        delegated tasks: worker runs, polling, recovery after a restart, notices
 internal/hindsight    Hindsight HTTP client (recall, retain, banks)
 internal/memory       recall block and once-per-conversation retain
@@ -798,8 +878,8 @@ internal/tracing      OTLP export and OpenInference attribute names; tracingtest
 depguard in `.golangci.yml` keeps the layers apart: `agent`, `native`,
 `hermes`, `tools` and `tasks` import nothing from the room layer
 (`matrixio`, `room`, `router`, `turns`, `roster`, `checkin`), `native` and
-`hermes` do not import each other, and `agent` imports nothing from roomd
-but `silence` and `tracing`.
+`hermes` do not import each other, `agent` imports nothing from roomd
+but `silence` and `tracing`, and `tools` nothing but `agent`.
 
 ## License
 

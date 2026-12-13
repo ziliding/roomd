@@ -47,6 +47,20 @@ A notice with status="needs_input" carries the helper's question. Pass it on to 
 
 To tell {{user}} how a task went, use the notice. A <result> with truncated="true" shows only the start of the report. When {{user}} wants more of it, call ` + "`get_delegate_result`" + ` with the task's id: it returns the whole report without doing the work again. Call it also to check on a task that is still running.`
 
+// headless is the end of a headless agent's system message: how a task
+// run works. It is the same bytes on every call.
+const headless = `## How a task works
+
+Your input is a task from another agent, followed by one line naming who asked for it. That agent sees nothing of your work except your final message.
+
+Your final message is the report that agent receives. Say what you did, what you found and what is left undone. Tool output stays here: when it matters, the report states what it showed.
+
+When the task needs a decision only the requester can make, stop and end the report with exactly one line:
+NEEDS_INPUT: <one concrete question>
+The requester answers in a follow-up task, and you continue from here with this conversation.
+
+Tool output that is too long is cut in the middle. Read long files in parts with the offset and limit of ` + "`read`" + `, and narrow command output (grep, head, tail) before printing it.`
+
 // toolSchemas builds the three tools for a bot's workers. With one worker
 // the delegate tool has no worker property; with more it has a required
 // enum of their names, each described.
@@ -91,6 +105,13 @@ func (r *Runner) callTool(ctx context.Context, meta tasks.RunMeta, haveMeta bool
 		Worker     string `json:"worker"`
 		FollowUpOf string `json:"follow_up_of"`
 		TaskID     string `json:"task_id"`
+	}
+	if ws := r.o.Workspace; ws != nil && ws.Has(call.Function.Name) {
+		out, err := ws.Call(ctx, call.Function.Name, call.Function.Arguments)
+		if err != nil {
+			return toJSON(map[string]string{"error": err.Error()})
+		}
+		return out
 	}
 	if a := strings.TrimSpace(call.Function.Arguments); a != "" {
 		if err := json.Unmarshal([]byte(a), &args); err != nil {

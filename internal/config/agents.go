@@ -88,9 +88,13 @@ type Agent struct {
 	InstructionsFile string        `yaml:"instructions_file"`
 	Timeout          time.Duration `yaml:"timeout"`
 
-	// Exec and Workdir configure the workspace tools (phase 3).
-	Exec    []string `yaml:"exec"`
-	Workdir string   `yaml:"workdir"`
+	// Exec is the argv prefix every workspace tool call runs through (roomd
+	// appends sh -c <script>); Workdir, an absolute path where that command
+	// runs, is where each call starts. OutputMaxChars is the most output a
+	// tool result carries (default DefaultOutputMaxChars).
+	Exec           []string `yaml:"exec"`
+	Workdir        string   `yaml:"workdir"`
+	OutputMaxChars int      `yaml:"output_max_chars"`
 
 	Instructions string `yaml:"-"` // contents of InstructionsFile, read by Load
 }
@@ -102,6 +106,20 @@ func (a *Agent) Seated() bool { return a.Seat != nil }
 func (a *Agent) Has(tool string) bool { return slices.Contains(a.Tools, tool) }
 
 func (a *Agent) delegates() bool { return a.Has(ToolDelegate) || a.Has(ToolAsk) }
+
+// WorkspaceTools returns the agent's workspace tools (read, write, edit,
+// bash), in the order its tools list them.
+func (a *Agent) WorkspaceTools() []string {
+	var ws []string
+	for _, t := range a.Tools {
+		if slices.Contains(workspaceTools, t) {
+			ws = append(ws, t)
+		}
+	}
+	return ws
+}
+
+func (a *Agent) workspace() bool { return len(a.WorkspaceTools()) > 0 }
 
 // Native is how roomd runs an agent with backend native.
 type Native struct {
@@ -233,6 +251,9 @@ func (c *Config) applyAgentDefaults() {
 		if a.Backend == "" {
 			a.Backend = BackendHermes
 		}
+		if a.OutputMaxChars == 0 && a.workspace() {
+			a.OutputMaxChars = DefaultOutputMaxChars
+		}
 		if a.MaxOpenTasks == 0 && a.delegates() {
 			a.MaxOpenTasks = DefaultMaxOpenTasks
 		}
@@ -248,6 +269,9 @@ func (c *Config) applyAgentDefaults() {
 			}
 			if n.MaxToolRounds == 0 {
 				n.MaxToolRounds = DefaultMaxToolRounds
+				if !a.Seated() {
+					n.MaxToolRounds = DefaultHeadlessMaxToolRounds
+				}
 			}
 		}
 	}
@@ -353,9 +377,6 @@ func (c *Config) validateAgents(lookupEnv func(string) (string, bool), fail func
 		case BackendNative:
 			if a.Hermes != nil {
 				fail("%s: backend native takes a native block, not a hermes block", where)
-			}
-			if !a.Seated() {
-				fail("%s", laterPhase(where, "a native agent without a seat", 3))
 			}
 			c.validateNative(where+".native", a.Native, fail)
 		default:
@@ -526,19 +547,20 @@ func (c *Config) validateTools(where string, a *Agent, fail func(string, ...any)
 	if a.Has(ToolAsk) {
 		fail("%s", laterPhase(where+".tools", "ask", 4))
 	}
-	var ws []string
-	for _, t := range workspaceTools {
-		if a.Has(t) {
-			ws = append(ws, t)
-		}
-	}
-	if len(ws) > 0 {
+	if ws := a.WorkspaceTools(); len(ws) > 0 {
 		if len(a.Exec) == 0 {
-			fail("%s.tools: %s need exec (every workspace tool runs through it)", where, strings.Join(ws, ", "))
+			fail("%s.tools: %s need exec (every workspace tool runs through it, never as roomd's own user)", where, strings.Join(ws, ", "))
+		} else if strings.TrimSpace(a.Exec[0]) == "" {
+			fail("%s.exec: the first element is the program to run and cannot be empty", where)
 		}
-		fail("%s", laterPhase(where+".tools", "the workspace tools ("+strings.Join(ws, ", ")+")", 3))
-	} else if len(a.Exec) > 0 || a.Workdir != "" {
-		fail("%s: exec and workdir are for the workspace tools (read, write, edit, bash)", where)
+		if a.Workdir != "" && !strings.HasPrefix(a.Workdir, "/") {
+			fail("%s.workdir %q must be an absolute path (it is a path where exec runs the command, not relative to the config file)", where, a.Workdir)
+		}
+		if a.OutputMaxChars < 1000 {
+			fail("%s.output_max_chars must be at least 1000", where)
+		}
+	} else if len(a.Exec) > 0 || a.Workdir != "" || a.OutputMaxChars != 0 {
+		fail("%s: exec, workdir and output_max_chars are for the workspace tools (read, write, edit, bash)", where)
 	}
 	if a.MaxOpenTasks < 0 {
 		fail("%s.max_open_tasks must be at least 1", where)

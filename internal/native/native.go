@@ -1,22 +1,26 @@
-// Package native is the backend of a bot that roomd runs itself: it calls
-// an OpenAI-compatible model directly, builds the system message and keeps
-// the session history, in place of a Hermes profile.
+// Package native is the backend of an agent that roomd runs itself: it
+// calls an OpenAI-compatible model directly, builds the system message and
+// keeps the session history, in place of a Hermes profile.
 //
-// Runner implements agent.Backend, so a native bot is driven exactly like a
-// Hermes one: Start returns a run id at once, the run
-// goes on in a goroutine, and Status reports it until it ends.
+// Runner implements agent.Backend, so a native agent is driven exactly like
+// a Hermes one: Start returns a run id at once, the run goes on in a
+// goroutine, and Status reports it until it ends. A seated agent's runs
+// come from the room; a headless agent's runs are tasks (internal/tasks).
 //
-//   - The system message is the persona, a blank line, the instructions the
-//     orchestrator passes (the room's rules for this bot) and, for a bot
-//     with workers, the harness block that explains the tools. All of it is
-//     fixed per bot and room, as is the tool list, so every call starts with
-//     the same bytes and the endpoint's prefix cache stays warm.
-//   - A bot with workers is offered three tools: delegate,
-//     get_delegate_result and cancel_delegate (see internal/tasks). A run
-//     calls the model, runs the tool calls it asks for, and calls it again,
-//     at most MaxToolRounds times in all. If the last allowed answer still
-//     asks for tools, its text is the reply (marked partial), or the run
-//     fails when it has none.
+//   - The system message is the prompt (a seated agent's persona), a blank
+//     line, the instructions Start receives (the room's rules for a seated
+//     agent, instructions_file for a headless one) and then one fixed block:
+//     for a headless agent the task block (headless), for a seated agent
+//     with workers the harness block that explains delegation. All of it is
+//     fixed per agent and room, as is the tool list, so every call starts
+//     with the same bytes and the endpoint's prefix cache stays warm.
+//   - A seated agent with workers is offered three tools: delegate,
+//     get_delegate_result and cancel_delegate (see internal/tasks). An agent
+//     with a Workspace is offered its tools too (internal/tools: read,
+//     write, edit, bash). A run calls the model, runs the tool calls it asks
+//     for, and calls it again, at most MaxToolRounds times in all. If the
+//     last allowed answer still asks for tools, its text is the reply
+//     (marked partial), or the run fails when it has none.
 //   - A session's history is stored only when its run completes: the user
 //     message (images replaced by a one-line note each), every assistant
 //     message with its tool calls, every tool result, and the reply. A
@@ -24,8 +28,10 @@
 //     same input again next time. Tasks it delegated keep running.
 //   - With Vision off, a run with images is refused with agent.ErrRejected;
 //     the orchestrator then retries it with the images as notes.
-//   - Steering is always refused. Runs live in this process only, so none is
-//     ever unknown after a restart.
+//   - Steering is always refused. Runs live in this process only: a run id
+//     carries the Runner's start time, so after a restart Status reports
+//     every earlier run as not found (agent.ErrRunNotFound), and a task that
+//     was following one becomes lost.
 //   - A run is a native.run span under the span on Start's context, with
 //     one llm span per model call and one tool span per tool call (see
 //     internal/tracing). Delegate links its task to the tool span.
@@ -37,6 +43,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +88,20 @@ type Options struct {
 	Tasks         Tasks
 	MaxToolRounds int // model calls per run, tool rounds included (default 4)
 	MaxOpenTasks  int // running tasks per bot (0: no limit)
+
+	// Workspace is the agent's workspace tools (nil: none).
+	Workspace Workspace
+	// Headless: the agent has no seat and runs tasks; its system message
+	// ends with the task block instead of the delegation harness.
+	Headless bool
+}
+
+// Workspace runs tools that act outside roomd (tools.Set implements it).
+type Workspace interface {
+	Specs() []agent.ToolSpec
+	Has(name string) bool
+	// Call runs one call; an error's message is for the model.
+	Call(ctx context.Context, name, arguments string) (string, error)
 }
 
 // DefaultMaxToolRounds is MaxToolRounds when it is left 0.
@@ -96,6 +117,7 @@ type Runner struct {
 
 	mu   sync.Mutex
 	runs map[string]*run
+	boot string // the Runner's start time, in every run id
 	next int64
 }
 
@@ -113,10 +135,19 @@ func New(o Options) *Runner {
 	if o.MaxToolRounds <= 0 {
 		o.MaxToolRounds = DefaultMaxToolRounds
 	}
-	r := &Runner{o: o, runs: map[string]*run{}}
+	r := &Runner{o: o, runs: map[string]*run{}, boot: strconv.FormatInt(time.Now().UnixNano(), 36)}
 	if len(o.Workers) > 0 && o.Tasks != nil {
 		r.tools = toolSchemas(o.Workers)
 		r.harness = strings.ReplaceAll(harness, "{{user}}", o.UserName)
+	}
+	if o.Workspace != nil {
+		for _, s := range o.Workspace.Specs() {
+			r.tools = append(r.tools, Tool{Type: "function",
+				Function: ToolFunction{Name: s.Name, Description: s.Description, Parameters: s.Parameters}})
+		}
+	}
+	if o.Headless {
+		r.harness = headless
 	}
 	return r
 }
@@ -142,7 +173,7 @@ func (r *Runner) Start(ctx context.Context, sessionID, instructions, input strin
 	r.mu.Lock()
 	r.sweep()
 	r.next++
-	id := fmt.Sprintf("native-%d", r.next)
+	id := fmt.Sprintf("native-%s-%d", r.boot, r.next)
 	r.runs[id] = &run{state: agent.Run{ID: id, Status: StatusRunning}, cancel: cancel}
 	r.mu.Unlock()
 	go r.execute(runCtx, id, sessionID, r.System(instructions), input, images)

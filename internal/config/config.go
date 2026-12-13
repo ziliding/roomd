@@ -389,7 +389,13 @@ const (
 	DefaultNativeMaxMessages = 60
 	DefaultNativeDropTo      = 30
 	DefaultMaxToolRounds     = 4
-	DefaultMaxOpenTasks      = 3
+	// DefaultHeadlessMaxToolRounds is max_tool_rounds for a headless native
+	// agent, whose tasks take many tool calls.
+	DefaultHeadlessMaxToolRounds = 40
+	// DefaultOutputMaxChars is output_max_chars for an agent with
+	// workspace tools.
+	DefaultOutputMaxChars = 16000
+	DefaultMaxOpenTasks   = 3
 
 	DefaultAgentTimeout      = 30 * time.Minute
 	DefaultTaskPollEvery     = 5 * time.Second

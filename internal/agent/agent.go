@@ -134,3 +134,13 @@ type Image struct {
 	MIME  string
 	Data  []byte
 }
+
+// ToolSpec describes one tool a native agent offers its model: the name the
+// model calls, what it reads about the tool, and the JSON schema of its
+// arguments. Packages that implement tools (internal/tools) describe them
+// with it, so the native backend needs none of their code.
+type ToolSpec struct {
+	Name        string
+	Description string
+	Parameters  map[string]any
+}

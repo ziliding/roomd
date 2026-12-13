@@ -8,12 +8,13 @@ deploy/data/
 deploy/crypto/
 # personas are private; deploy/deploy.sh copies them to the host
 deploy/personas/
-# only the default group rules, the one-to-one rules and the worker rules are
-# shared; per-room rules files stay local
+# only the default group rules, the one-to-one rules, the worker rules and the
+# headless worker prompt are shared; per-room rules files stay local
 deploy/rules/*
 !deploy/rules/rules.md
 !deploy/rules/dm.md
 !deploy/rules/worker.md
+!deploy/rules/worker-prompt.md
 /roomd-linux
 dist/
 roomd-linux

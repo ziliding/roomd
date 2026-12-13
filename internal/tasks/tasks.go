@@ -1,7 +1,9 @@
 // Package tasks runs the work native bots delegate: each task is one run on
-// a worker (a Hermes profile with tools and no persona), recorded in the
-// tasks table, polled until it ends, and reported back to the bot as a
-// notice.
+// a worker (a headless agent: a Hermes profile, or a native agent with
+// workspace tools), recorded in the tasks table, polled until it ends, and
+// reported back to the bot as a notice. Every worker is driven through the
+// same Runner interface; the task's worker session id is the session the
+// worker keeps its history under (native_messages for a native worker).
 //
 //   - Delegate starts the worker run and returns at once. The worker's input
 //     is the task text and one line naming who asked; nothing else from the
@@ -10,7 +12,8 @@
 //   - A task ends completed, needs_input (the worker's report ends with a
 //     "NEEDS_INPUT: <question>" line), failed (including timed out),
 //     cancelled or lost (the worker no longer knows the run, or the task's
-//     worker was removed from the config). Every ending but cancelled leaves
+//     worker was removed from the config). A native worker's run lives in
+//     roomd's process, so after a restart its task becomes lost. Every ending but cancelled leaves
 //     a notice for the bot; OnEnd is told so the room can deliver it.
 //   - A notice is marked delivered only after a run that carried it
 //     completed (Delivered), so a failed run offers it again.
@@ -19,8 +22,9 @@
 //   - A bot sees and cancels only its own tasks.
 //   - Each task is a root task span, linked to the span on Delegate's
 //     context (the delegate tool call) and carrying that span's ids as
-//     roomd.delegate.trace_id and roomd.delegate.span_id. The worker's
-//     hermes.run is its child, with a worker.poll event per run status
+//     roomd.delegate.trace_id and roomd.delegate.span_id. The worker's run
+//     span (hermes.run, or native.run with its llm and tool spans) is its
+//     child, with a worker.poll event per run status
 //     seen. It ends with the task. A task followed again after a restart
 //     gets a new span marked roomd.resumed.
 package tasks
@@ -68,7 +72,8 @@ func MetaFrom(ctx context.Context) (RunMeta, bool) {
 }
 
 // Runner starts and follows runs on one worker: agent.Backend without
-// steering, which tasks never use (hermes.Client implements it).
+// steering, which tasks never use (hermes.Client and native.Runner
+// implement it).
 type Runner interface {
 	Start(ctx context.Context, sessionID, instructions, input string, images ...agent.Image) (string, error)
 	Status(ctx context.Context, runID string) (agent.Run, error)
