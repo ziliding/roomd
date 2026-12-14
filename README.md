@@ -435,12 +435,47 @@ curl -H "Authorization: Bearer $T" -d '{"text": "hi Eve"}' http://127.0.0.1:8650
   returns 202 and `{"id": "$stage_..."}` once roomd has recorded and queued
   the message. Its sender is `user`, so commands work as in Matrix.
 - `GET /stage/rooms/{room}/events` streams Server-Sent Events: `user` (the
-  posted message), `message` (`id`, `agent`, `text`, `reply_to`, `ts`),
-  `notice`, `reaction` and `typing`. Each carries `room`; `agent` is the
-  agent key. A client that falls behind is disconnected, and events sent
-  while no client is connected are not replayed.
+  posted message: `id`, `text`, `ts`), `message` (`id`, `agent`, `text`,
+  `reply_to`, `ts`), `notice` (`id`, `agent`, `text`, `ts`), `reaction`
+  (`agent`, `target`, `key`) and `typing` (`agent`, `on`). Each carries
+  `room`; `agent` is the agent key. A client that falls behind is
+  disconnected, and events sent while no client is connected are not
+  replayed.
+- `GET /stage/rooms/{room}/messages?limit=N` returns the latest N
+  transcript entries, oldest first, as a JSON array of `{"id", "sender",
+  "text", "ts"}`; `sender` is `user` or the agent key. N defaults to 50 and
+  is capped at 200. A check-in or background reply posted while no client
+  was connected is here.
 - A missing or wrong token gets 401, a room that is not a desk room 404,
-  and empty or oversized text 400. Images are not carried either way.
+  and empty or oversized text 400. Images are not carried either way: an
+  image in a reply is posted as the note "(image could not be sent)", as
+  in a Matrix room where an upload fails.
+
+On the stream, a desk room behaves like a Matrix room with the same
+settings: `typing` turns on when a bot's run starts and off when it ends;
+a reply longer than one event arrives as several `message` events; a run
+past `background_after` posts the notifier's hand-off `notice`, then its
+result as a `message` whose `reply_to` is the message that asked; a bot
+reports an ended delegated task as a reply to the message that asked for
+it; `!reset`, `!continue` and `!explain` work when posted as text; a
+message steered into a busy bot's run gets that bot's ✓ `reaction`; when
+the bots stop at `max_bot_turns`, the notifier puts the ⏩ `reaction` on
+the last bot message (answer it by posting `!continue`); and a group cast
+takes turns by the same rules or router.
+
+`roomd chat` talks to a desk room from a terminal. It reads the stage URL
+from `ROOMD_STAGE_URL` and the token from `ROOMD_STAGE_TOKEN` (never from
+an argument), prints the room's last 50 entries, then posts each line you
+type and prints what arrives: replies as `[Eve] text`, your own messages as
+`[you] text`, and notices, reactions and `Eve is typing…` on lines that
+start with `--`. It ends on Ctrl-C, or at the end of its input once every
+line has come back, no one is typing and the room has been quiet for 3
+seconds, so `echo hi | roomd chat --room desk-eve` waits for the reply.
+
+```sh
+export ROOMD_STAGE_URL=http://127.0.0.1:8650 ROOMD_STAGE_TOKEN=...
+roomd chat --room desk-eve
+```
 
 A posted message starts agent runs with the cast's tools, so the stage
 token is as sensitive as the bots' access tokens. The API speaks plain
@@ -542,6 +577,8 @@ internal/tasks        delegated tasks: sessions, delegate and ask, polling, noti
 internal/hindsight    Hindsight client
 internal/memory       recall and retain
 internal/room         the orchestrator: one worker per room, turn chains, background runs, check-ins
+internal/stage        the stage API: desk rooms over HTTP and Server-Sent Events
+internal/stage/chat   roomd chat, the stage API's command-line client (standard library only)
 internal/tracing      OTLP export; tracingtest fakes a collector
 ```
 

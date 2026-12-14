@@ -6,7 +6,8 @@
 // through the same two seams: a posted message enters as a
 // matrixio.Message through the handler the Server is given, and each bot in
 // a desk room posts through a Poster, which publishes events to the Hub.
-// Clients read those events from the room's Server-Sent Events stream.
+// Clients read those events from the room's Server-Sent Events stream, and
+// a room's recent conversation from its transcript.
 //
 // The rules:
 //
@@ -23,6 +24,9 @@
 //     transcript is the record.
 //   - A Poster never blocks on a client and refuses images, which desk
 //     rooms do not carry in either direction.
+//   - History is the transcript: the latest entries of the room, oldest
+//     first, DefaultHistory of them unless the request asks for fewer or
+//     more, never more than MaxHistory. A sender is "user" or the agent key.
 //   - Serve ends every stream when its context ends.
 package stage
 
@@ -40,10 +44,12 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ziliding/hermes-roomd/internal/matrixio"
+	"github.com/ziliding/hermes-roomd/internal/transcript"
 )
 
 // Limits and defaults of the API.
@@ -59,6 +65,10 @@ const (
 	writeTimeout = 10 * time.Second
 	// EventIDPrefix starts every event id the stage transport generates.
 	EventIDPrefix = "$stage_"
+	// DefaultHistory is how many entries a history request returns when it
+	// names no limit; MaxHistory is the most it returns.
+	DefaultHistory = 50
+	MaxHistory     = 200
 )
 
 // Options configure a Server.
@@ -70,6 +80,11 @@ type Options struct {
 	// message is recorded and queued.
 	Handle func(ctx context.Context, m matrixio.Message)
 	Hub    *Hub
+	// Store is the transcript the history is read from.
+	Store *transcript.Store
+	// Agents maps each seated agent's Matrix id to its agent key, so the
+	// history names senders as events do.
+	Agents map[string]string
 	Log    *slog.Logger
 	// Heartbeat is how often a stream sends an SSE comment (0: DefaultHeartbeat).
 	Heartbeat time.Duration
@@ -97,6 +112,7 @@ func New(o Options) *Server {
 	s := &Server{o: o, tokenHash: sha256.Sum256([]byte(o.Token)), mux: http.NewServeMux()}
 	s.mux.HandleFunc("POST /stage/rooms/{room}/messages", s.room(s.postMessage))
 	s.mux.HandleFunc("GET /stage/rooms/{room}/events", s.room(s.events))
+	s.mux.HandleFunc("GET /stage/rooms/{room}/messages", s.room(s.history))
 	return s
 }
 
@@ -161,6 +177,44 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, room string
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	json.NewEncoder(w).Encode(map[string]string{"id": id})
+}
+
+// history handles GET /stage/rooms/{room}/messages?limit=N: the latest N
+// transcript entries, oldest first.
+func (s *Server) history(w http.ResponseWriter, r *http.Request, room string) {
+	limit := DefaultHistory
+	if q := r.URL.Query().Get("limit"); q != "" {
+		n, err := strconv.Atoi(q)
+		if err != nil || n < 1 {
+			http.Error(w, "limit must be a positive integer", http.StatusBadRequest)
+			return
+		}
+		limit = min(n, MaxHistory)
+	}
+	entries, err := s.o.Store.Since(r.Context(), room, 0, limit)
+	if err != nil {
+		s.o.Log.Error("stage: reading the history", "room", room, "err", err)
+		http.Error(w, "", http.StatusInternalServerError)
+		return
+	}
+	out := make([]historyEntry, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, historyEntry{ID: e.EventID, Sender: s.senderKey(e.Sender), Text: e.Body, TS: e.TS})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
+}
+
+// senderKey names a transcript sender as events do: "user" or the agent
+// key. A sender that is neither keeps its Matrix id.
+func (s *Server) senderKey(mxid string) string {
+	if mxid == s.o.User {
+		return "user"
+	}
+	if k, ok := s.o.Agents[mxid]; ok {
+		return k
+	}
+	return mxid
 }
 
 // events handles GET /stage/rooms/{room}/events: the room's event stream.
@@ -232,6 +286,14 @@ func NewEventID() (string, error) {
 		return "", err
 	}
 	return EventIDPrefix + strings.ToLower(idEncoding.EncodeToString(b[:])), nil
+}
+
+// historyEntry is one entry of a history response.
+type historyEntry struct {
+	ID     string `json:"id"`
+	Sender string `json:"sender"`
+	Text   string `json:"text"`
+	TS     int64  `json:"ts"`
 }
 
 // Event payloads. Each carries its room; clients ignore fields they do not
