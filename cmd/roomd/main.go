@@ -32,6 +32,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/roster"
 	"github.com/ziliding/hermes-roomd/internal/router"
 	"github.com/ziliding/hermes-roomd/internal/stage"
+	"github.com/ziliding/hermes-roomd/internal/stage/chat"
 	"github.com/ziliding/hermes-roomd/internal/tasks"
 	"github.com/ziliding/hermes-roomd/internal/tools"
 	"github.com/ziliding/hermes-roomd/internal/tracing"
@@ -40,6 +41,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "chat" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := chat.Main(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
+	}
 	cfgPath := flag.String("config", "roomd.yaml", "path to the YAML config")
 	debug := flag.Bool("debug", false, "debug logging")
 	check := flag.Bool("check", false, "only load and validate the config (and its rules files and env vars), then exit")
@@ -220,8 +227,12 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	}()
 	stageDone := make(chan struct{})
 	if stageLn != nil {
+		agentOf := map[string]string{} // Matrix id → agent key, for the history
+		for _, k := range cfg.SeatedNames() {
+			agentOf[cfg.Agents[k].Seat.MXID] = k
+		}
 		srv := stage.New(stage.Options{Token: cfg.Stage.Token, User: cfg.User, Rooms: cfg.DeskRoomIDs(),
-			Handle: orch.Handle, Hub: hub, Log: log})
+			Handle: orch.Handle, Hub: hub, Store: store, Agents: agentOf, Log: log})
 		go func() {
 			defer close(stageDone)
 			if err := stage.Serve(ctx, stageLn, srv); err != nil {

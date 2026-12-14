@@ -2,6 +2,7 @@ package stage
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/media"
 	"github.com/ziliding/hermes-roomd/internal/room"
 	"github.com/ziliding/hermes-roomd/internal/roster"
+	"github.com/ziliding/hermes-roomd/internal/stage/chat"
 	"github.com/ziliding/hermes-roomd/internal/transcript"
 	"github.com/ziliding/hermes-roomd/internal/turns"
 )
@@ -29,6 +31,7 @@ const token = "secret-token"
 type stageEnv struct {
 	t      *testing.T
 	url    string
+	h      http.Handler // the stage API itself, for a client the test drives in process
 	cancel context.CancelFunc
 	served chan error
 }
@@ -66,8 +69,9 @@ func newStage(t *testing.T) *stageEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := New(Options{Token: token, User: "@alex:z", Rooms: []string{"desk"}, Handle: orch.Handle, Hub: hub, Log: log})
-	e := &stageEnv{t: t, url: "http://" + ln.Addr().String(), cancel: cancel, served: make(chan error, 1)}
+	srv := New(Options{Token: token, User: "@alex:z", Rooms: []string{"desk"}, Handle: orch.Handle, Hub: hub,
+		Store: store, Agents: map[string]string{"@ada:z": "ada"}, Log: log})
+	e := &stageEnv{t: t, url: "http://" + ln.Addr().String(), h: srv, cancel: cancel, served: make(chan error, 1)}
 	go func() { e.served <- Serve(ctx, ln, srv) }()
 	return e
 }
@@ -195,6 +199,10 @@ func TestRefusals(t *testing.T) {
 		{"empty text", "POST", "/stage/rooms/desk/messages", token, `{"text":"  "}`, 400},
 		{"no text", "POST", "/stage/rooms/desk/messages", token, `{}`, 400},
 		{"not JSON", "POST", "/stage/rooms/desk/messages", token, `hi`, 400},
+		{"no token, history", "GET", "/stage/rooms/desk/messages", "", "", 401},
+		{"not a desk room, history", "GET", "/stage/rooms/lounge/messages", token, "", 404},
+		{"limit not a number", "GET", "/stage/rooms/desk/messages?limit=ten", token, "", 400},
+		{"limit zero", "GET", "/stage/rooms/desk/messages?limit=0", token, "", 400},
 		{"text over 64 KiB", "POST", "/stage/rooms/desk/messages", token, `{"text":"` + strings.Repeat("a", MaxTextBytes+1) + `"}`, 400},
 	}
 	for _, c := range cases {
@@ -244,5 +252,163 @@ func TestPosterRefusesImages(t *testing.T) {
 	}
 	if _, err := p.Download(context.Background(), "mxc://x/y", "", 1); err != ErrNoImages {
 		t.Fatalf("Download: %v", err)
+	}
+}
+
+func (e *stageEnv) history(query string) []historyEntry {
+	e.t.Helper()
+	resp := e.do("GET", "/stage/rooms/desk/messages"+query, token, "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		e.t.Fatalf("history: %d", resp.StatusCode)
+	}
+	var out []historyEntry
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		e.t.Fatal(err)
+	}
+	return out
+}
+
+// postAndAwaitReply posts text with no stream open and waits until the
+// history holds it and ada's reply, the latest two entries.
+func (e *stageEnv) postAndAwaitReply(text string) (asked, reply historyEntry) {
+	e.t.Helper()
+	id := e.post(text)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if h := e.history("?limit=2"); len(h) == 2 && h[0].ID == id {
+			return h[0], h[1]
+		}
+	}
+	e.t.Fatalf("no reply to %q in the history within 5s", text)
+	return
+}
+
+// A message posted and answered while no client was subscribed is in the
+// history, oldest first, its senders named as events name them; limit
+// keeps the latest entries.
+func TestHistory(t *testing.T) {
+	e := newStage(t)
+	if h := e.history(""); len(h) != 0 {
+		t.Fatalf("history of an empty room: %+v", h)
+	}
+	asked, reply := e.postAndAwaitReply("first")
+	if !strings.HasPrefix(asked.ID, EventIDPrefix) || asked.Sender != "user" || asked.Text != "first" || asked.TS == 0 {
+		t.Fatalf("user entry %+v", asked)
+	}
+	if !strings.HasPrefix(reply.ID, EventIDPrefix) || reply.Sender != "ada" || reply.Text != "hi from ada" || reply.TS < asked.TS {
+		t.Fatalf("reply entry %+v", reply)
+	}
+	e.postAndAwaitReply("second")
+	all := e.history("")
+	var texts []string
+	for _, h := range all {
+		texts = append(texts, h.Sender+": "+h.Text)
+	}
+	if got := strings.Join(texts, " | "); got != "user: first | ada: hi from ada | user: second | ada: hi from ada" {
+		t.Fatalf("history %q", got)
+	}
+	if h := e.history("?limit=1"); len(h) != 1 || h[0] != all[3] {
+		t.Fatalf("limit=1: %+v, want the latest entry %+v", h, all[3])
+	}
+	if h := e.history("?limit=1000"); len(h) != 4 {
+		t.Fatalf("limit=1000: %d entries, want all 4", len(h))
+	}
+}
+
+// roomd chat prints the history, then sends a line from its input and
+// prints the user event and the reply, and exits once the room is quiet.
+func TestChat(t *testing.T) {
+	e := newStage(t)
+	e.postAndAwaitReply("earlier")
+
+	var out bytes.Buffer
+	c := chat.Client{URL: e.url, Token: token, Room: "desk", Quiet: 300 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.Run(ctx, strings.NewReader("hello Ada\n\n"), &out); err != nil {
+		t.Fatalf("run: %v\n%s", err, out.String())
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("chat did not exit once the room was quiet:\n%s", out.String())
+	}
+	want := "[you] earlier\n[Ada] hi from ada\n[you] hello Ada\n-- Ada is typing…\n[Ada] hi from ada\n"
+	if out.String() != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", out.String(), want)
+	}
+}
+
+// runChat runs roomd chat on the desk room with input and returns what it
+// printed. It fails the test unless the client exits on its own.
+func runChat(t *testing.T, url, input string) string {
+	t.Helper()
+	var out bytes.Buffer
+	c := chat.Client{URL: url, Token: token, Room: "desk", Quiet: 200 * time.Millisecond, Wait: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.Run(ctx, strings.NewReader(input), &out); err != nil {
+		t.Fatalf("run: %v\n%s", err, out.String())
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("chat did not exit:\n%s", out.String())
+	}
+	return out.String()
+}
+
+// roomd chat waits for a reply whose run starts later than Client.Quiet
+// after the message: here Hermes answers the first start with 429 and
+// Retry-After: 1, so for a second the room is quiet and no one is typing.
+func TestChatWaitsForALateRun(t *testing.T) {
+	d := newDesk(t, deskOpts{})
+	d.runs.StartStatus = func(n int) int {
+		if n == 1 {
+			return http.StatusTooManyRequests
+		}
+		return 0
+	}
+	got := runChat(t, d.url, "hello Ada\n")
+	if want := "[you] hello Ada\n-- Ada is typing…\n[Ada] hi from ada\n"; got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// roomd chat waits through a background hand-off: the run stays typing
+// after the notice, so the client stays until the result arrives.
+func TestChatWaitsForABackgroundResult(t *testing.T) {
+	d := newDesk(t, deskOpts{backgroundAfter: 30 * time.Millisecond, reply: func(string, int) string {
+		time.Sleep(time.Second)
+		return "done: the report"
+	}})
+	got := runChat(t, d.url, "Ada, write the report\n")
+	want := "[you] Ada, write the report\n-- Ada is typing…\n-- Ada: Ada is working on it…\n[Ada] done: the report\n"
+	if got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// roomd chat takes the stage URL and token only from the environment, and
+// reports a refused token or a room that is not a desk room.
+func TestChatMain(t *testing.T) {
+	e := newStage(t)
+	env := func(vars map[string]string) func(string) string { return func(k string) string { return vars[k] } }
+	good := map[string]string{chat.URLEnv: e.url, chat.TokenEnv: token}
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+		code int
+		msg  string
+	}{
+		{"no room", nil, good, 2, "usage"},
+		{"token as an argument", []string{"--room", "desk", "--token", token}, good, 2, "not defined"},
+		{"no env", []string{"--room", "desk"}, nil, 2, chat.URLEnv + " and " + chat.TokenEnv},
+		{"wrong token", []string{"--room", "desk"}, map[string]string{chat.URLEnv: e.url, chat.TokenEnv: "nope"}, 1, "refused the token"},
+		{"not a desk room", []string{"--room", "lounge"}, good, 1, "not a desk room"},
+	}
+	for _, c := range cases {
+		var out, errOut bytes.Buffer
+		code := chat.Main(context.Background(), c.args, env(c.env), strings.NewReader(""), &out, &errOut)
+		if code != c.code || !strings.Contains(errOut.String(), c.msg) {
+			t.Errorf("%s: exit %d, stderr %q; want %d and %q", c.name, code, errOut.String(), c.code, c.msg)
+		}
 	}
 }
