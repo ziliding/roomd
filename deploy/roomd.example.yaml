@@ -43,6 +43,29 @@ rooms:                                   # room IDs from Room settings → Advan
     bots: [eve]
     rules_file: rules/dm.md            # the shipped one-to-one rules: no other characters, every message gets an answer
     router: false                      # the turn rules decide here, so she answers every message; with router.enabled on, false is the only useful value (default: router.enabled)
+  # A desk room: transport: stage (default: matrix). Its messages arrive over
+  # the stage API (below) instead of Matrix, and its bots' replies, notices,
+  # reactions and typing leave as Server-Sent Events. Every other room
+  # setting means the same as in a Matrix room. It has no Matrix room, invite
+  # or sync loop; its conversation lives in roomd's transcript only. Its id
+  # is used in URLs: lowercase letters, digits and -.
+  - id: desk-eve
+    transport: stage
+    bots: [eve]
+    rules_file: rules/dm.md
+    router: false
+
+# The stage API (optional): the HTTP server desk rooms are served by.
+# Required when any room has transport: stage.
+#   POST /stage/rooms/<id>/messages  {"text": "..."}  → 202 {"id": "$stage_..."}
+#   GET  /stage/rooms/<id>/events    Server-Sent Events: user, message, notice, reaction, typing
+# Every request carries "Authorization: Bearer <token>". A posted message
+# starts agent runs with the cast's tools, so the token is as sensitive as
+# the bots' access tokens. Traffic is plain HTTP: listen on loopback, or on
+# a tailnet address where the tailnet encrypts it.
+stage:
+  listen: 127.0.0.1:8650               # host:port; the host is required and must not be 0.0.0.0 or ::
+  token_env: ROOMD_STAGE_TOKEN         # the bearer token; must be non-empty
 
 # Providers are the model endpoints that native agents, the router and the
 # summary model call, by name. Several can share one. The router and the

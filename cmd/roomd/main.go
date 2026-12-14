@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"os"
 	"os/signal"
 	"slices"
@@ -30,6 +31,7 @@ import (
 	"github.com/ziliding/hermes-roomd/internal/room"
 	"github.com/ziliding/hermes-roomd/internal/roster"
 	"github.com/ziliding/hermes-roomd/internal/router"
+	"github.com/ziliding/hermes-roomd/internal/stage"
 	"github.com/ziliding/hermes-roomd/internal/tasks"
 	"github.com/ziliding/hermes-roomd/internal/tools"
 	"github.com/ziliding/hermes-roomd/internal/tracing"
@@ -151,7 +153,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	var roomErrs []error
 	syncing := 0
 	for _, k := range keys {
-		rooms := cfg.RoomsOf(k)
+		rooms := cfg.MatrixRoomsOf(k)
 		if len(rooms) == 0 {
 			continue
 		}
@@ -177,6 +179,21 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	for _, k := range keys {
 		posters[k], runners[k] = senders[k], runnerFor[k]
 	}
+	// Desk rooms: each bot posts there through a stage poster. The listener
+	// opens now, so a bad stage.listen stops roomd before any room runs.
+	var hub *stage.Hub
+	var stageLn net.Listener
+	deskPosters := map[string]room.Poster{}
+	if st := cfg.Stage; st != nil {
+		hub = stage.NewHub(0)
+		for _, k := range keys {
+			deskPosters[k] = &stage.Poster{Hub: hub, Agent: k}
+		}
+		if stageLn, err = net.Listen("tcp", st.Listen); err != nil {
+			return fmt.Errorf("stage.listen: %w", err)
+		}
+		defer func() { _ = stageLn.Close() }() // already closed once stage.Serve has run
+	}
 	var routerLog io.Writer
 	if cfg.Router.Enabled && cfg.Router.LogFile != "" {
 		f, err := os.OpenFile(cfg.Router.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -186,7 +203,7 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		defer f.Close()
 		routerLog = f
 	}
-	specs, retainers := buildRooms(cfg, store, posters, runners, routerLog, uint64(time.Now().UnixNano()), log)
+	specs, retainers := buildRooms(cfg, store, posters, deskPosters, runners, routerLog, uint64(time.Now().UnixNano()), log)
 	orch := room.New(room.Options{Store: store, RoomSpecs: specs, MaxDeltaLines: cfg.MaxDeltaLines, Log: log,
 		RunTimeout: cfg.HermesTimeout, Files: files, Tasks: mgr})
 
@@ -201,6 +218,20 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		orch.Run(ctx)
 		close(done)
 	}()
+	stageDone := make(chan struct{})
+	if stageLn != nil {
+		srv := stage.New(stage.Options{Token: cfg.Stage.Token, User: cfg.User, Rooms: cfg.DeskRoomIDs(),
+			Handle: orch.Handle, Hub: hub, Log: log})
+		go func() {
+			defer close(stageDone)
+			if err := stage.Serve(ctx, stageLn, srv); err != nil {
+				log.Error("stage API stopped; stopping roomd", "err", err)
+				cancel()
+			}
+		}()
+	} else {
+		close(stageDone)
+	}
 	retainDone := make(chan struct{})
 	go func() {
 		defer close(retainDone)
@@ -208,14 +239,15 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 	}()
 	log.Info("roomd ready", "rooms", len(cfg.Rooms), "bots", len(keys), "sync_loops", syncing,
 		"router", cfg.Router.Enabled, "router_model", cfg.Router.Model, "encryption", cfg.Encryption.Enabled,
-		"tracing", cfg.Tracing.Enabled, "memory", cfg.Memory.Enabled, "retainers", len(retainers), "summary_model", cfg.Memory.Retain.Summary.Model, "media_dirs", len(cfg.MediaDirs))
+		"tracing", cfg.Tracing.Enabled, "memory", cfg.Memory.Enabled, "retainers", len(retainers), "summary_model", cfg.Memory.Retain.Summary.Model, "media_dirs", len(cfg.MediaDirs),
+		"desk_rooms", len(cfg.DeskRoomIDs()), "stage", stageLn != nil)
 
 	// One sync loop per bot, over its own rooms: each event arrives once per
 	// bot in its room, and the orchestrator handles the first. A loop retries
 	// its own failures; the loops end when ctx does (a signal).
 	var loops sync.WaitGroup
 	for _, k := range keys {
-		if rooms := cfg.RoomsOf(k); len(rooms) > 0 {
+		if rooms := cfg.MatrixRoomsOf(k); len(rooms) > 0 {
 			loops.Go(func() {
 				matrixio.Listen(ctx, senders[k], rooms, startAt, cfg.User, log.With("bot", k), func(m matrixio.Message) {
 					orch.Handle(ctx, m)
@@ -224,8 +256,10 @@ func run(ctx context.Context, cfgPath string, log *slog.Logger) error {
 		}
 	}
 	loops.Wait()
+	<-ctx.Done() // with only desk rooms there is no sync loop to wait on
 	cancel()
 	<-done
+	<-stageDone
 	<-retainDone
 	mgr.Wait()
 	return nil
@@ -404,8 +438,9 @@ func (w webSearcher) Search(ctx context.Context, query string, count int) (tools
 // config: one roster per room (the user plus that room's bots), the room's
 // rules rendered per bot, a decider over that cast with the room's
 // max_bot_turns (the LLM router where cfg.RouterOn, else the turn rules),
-// and recall/retain against the room's own bank.
-func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]room.Poster, runners map[string]agent.Backend,
+// and recall/retain against the room's own bank. A bot posts through
+// posters in a Matrix room and through deskPosters in a desk room.
+func buildRooms(cfg *config.Config, store *transcript.Store, posters, deskPosters map[string]room.Poster, runners map[string]agent.Backend,
 	routerLog io.Writer, seed uint64, log *slog.Logger) ([]room.RoomSpec, []*memory.Retainer) {
 	blurbs := map[string]string{}
 	for _, k := range cfg.SeatedNames() {
@@ -423,8 +458,12 @@ func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]
 		r := roster.New(cfg.User, cfg.UserDisplay, people)
 		var bots []*room.Bot
 		for _, k := range rc.Bots {
+			p := posters[k]
+			if rc.Desk() {
+				p = deskPosters[k]
+			}
 			bots = append(bots, &room.Bot{
-				Key: k, Poster: posters[k], Backend: runners[k],
+				Key: k, Poster: p, Backend: runners[k],
 				System: room.SystemPrompt(rc.Rules, r, k, blurbs), // per room: the room's rules and cast
 			})
 		}
@@ -479,7 +518,7 @@ func buildRooms(cfg *config.Config, store *transcript.Store, posters map[string]
 			log.Info("room memory", "room", rc.Label(), "bank", eff.BankID, "recall", eff.Recall, "retain", eff.Retain)
 		}
 		specs = append(specs, spec)
-		log.Info("room", "room", rc.Label(), "id", rc.ID, "bots", strings.Join(rc.Bots, ","), "notifier", rc.Notifier,
+		log.Info("room", "room", rc.Label(), "id", rc.ID, "transport", rc.Transport, "bots", strings.Join(rc.Bots, ","), "notifier", rc.Notifier,
 			"max_bot_turns", rc.MaxBotTurns, "background_after", time.Duration(*rc.BackgroundAfter), "rules_file", rc.RulesFile)
 	}
 	return specs, retainers

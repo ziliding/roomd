@@ -375,7 +375,7 @@ keys, except a ChatGPT `token_file`. Relative paths resolve against the
 config file's folder.
 
 Top-level blocks: `providers`, `agents`, `rooms`, `delegation`, `search`,
-`router`, `memory`, `check_in`, `tracing`, `encryption`, plus
+`router`, `memory`, `check_in`, `tracing`, `encryption`, `stage`, plus
 `homeserver`, `user`, `group_words`, `state_db`, `hermes_timeout`,
 `media_dirs` and a few more.
 
@@ -403,8 +403,51 @@ rooms:
 ```
 
 Turns, commands, the router and memory cover only the room's cast. Each bot
-runs its own `/sync` loop over its rooms and accepts the user's invites to
-them. A room's `check_in` and parts of its `memory` override the top level.
+runs its own `/sync` loop over its Matrix rooms and accepts the user's
+invites to them. A room's `check_in` and parts of its `memory` override the
+top level.
+
+### Desk rooms and the stage API
+
+A room with `transport: stage` (default `matrix`) is a **desk room**: a
+client such as a desktop companion talks to it over HTTP instead of Matrix.
+The orchestrator handles it like a Matrix room, so its cast, turn rules or
+router, rules file, notices, background hand-off, commands, check-ins and
+memory work the same. Its conversation lives in roomd's transcript and in
+no Matrix room; it has no sync loop and needs no invite. Its `id` is used in
+URLs: lowercase letters, digits and `-`.
+
+```yaml
+rooms:
+  - { id: desk-eve, transport: stage, bots: [eve], rules_file: rules/dm.md, router: false }
+stage:
+  listen: 127.0.0.1:8650           # host:port, never 0.0.0.0 or ::
+  token_env: ROOMD_STAGE_TOKEN     # the bearer token
+```
+
+```sh
+T=$ROOMD_STAGE_TOKEN
+curl -N -H "Authorization: Bearer $T" http://127.0.0.1:8650/stage/rooms/desk-eve/events
+curl -H "Authorization: Bearer $T" -d '{"text": "hi Eve"}' http://127.0.0.1:8650/stage/rooms/desk-eve/messages
+```
+
+- `POST /stage/rooms/{room}/messages` with `{"text": ...}` (at most 64 KiB)
+  returns 202 and `{"id": "$stage_..."}` once roomd has recorded and queued
+  the message. Its sender is `user`, so commands work as in Matrix.
+- `GET /stage/rooms/{room}/events` streams Server-Sent Events: `user` (the
+  posted message), `message` (`id`, `agent`, `text`, `reply_to`, `ts`),
+  `notice`, `reaction` and `typing`. Each carries `room`; `agent` is the
+  agent key. A client that falls behind is disconnected, and events sent
+  while no client is connected are not replayed.
+- A missing or wrong token gets 401, a room that is not a desk room 404,
+  and empty or oversized text 400. Images are not carried either way.
+
+A posted message starts agent runs with the cast's tools, so the stage
+token is as sensitive as the bots' access tokens. The API speaks plain
+HTTP: listen on loopback, or on a tailnet address where the tailnet
+encrypts the traffic. roomd refuses to start when a desk room has no
+`stage` block, when `stage.listen` names no host or `0.0.0.0`/`::`, or
+when the token variable is empty.
 
 ### Startup checks
 

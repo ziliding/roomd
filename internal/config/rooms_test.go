@@ -220,3 +220,55 @@ rooms:
 		})
 	}
 }
+
+func TestDeskRooms(t *testing.T) {
+	desk := threeBots + `
+rooms:
+  - "!lounge:example.com"
+  - { id: desk-ada, transport: stage, bots: [ada] }
+stage: { listen: "127.0.0.1:8650", token_env: STAGE_TOKEN }
+`
+	withToken := map[string]string{"STAGE_TOKEN": " tok "}
+	for k, v := range threeEnv {
+		withToken[k] = v
+	}
+	c, err := Parse([]byte(desk), env(withToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Rooms[0].Transport != TransportMatrix || c.Rooms[0].Desk() || !c.Rooms[1].Desk() {
+		t.Fatalf("transports %q %q", c.Rooms[0].Transport, c.Rooms[1].Transport)
+	}
+	if c.Stage.Token != "tok" || !reflect.DeepEqual(c.DeskRoomIDs(), []string{"desk-ada"}) {
+		t.Fatalf("stage %+v, desk rooms %v", c.Stage, c.DeskRoomIDs())
+	}
+	if got := c.MatrixRoomsOf("ada"); !reflect.DeepEqual(got, []string{"!lounge:example.com"}) {
+		t.Fatalf("ada's Matrix rooms %v: desk rooms get no sync loop or membership check", got)
+	}
+
+	stageOnly := threeBots + "rooms: [\"!lounge:example.com\"]\nstage: { listen: \"[::1]:8650\", token_env: STAGE_TOKEN }\n"
+	if _, err := Parse([]byte(stageOnly), env(withToken)); err != nil {
+		t.Fatalf("a stage block with no desk room is valid: %v", err)
+	}
+
+	for _, tc := range []struct{ name, yaml, want string }{
+		{"no stage block", threeBots + "rooms: [{ id: desk, transport: stage }]\n", `desk room "desk" needs the stage block`},
+		{"uppercase id", strings.Replace(desk, "desk-ada", "Desk", 1), `desk room "Desk": its id is used in URLs`},
+		{"matrix id", strings.Replace(desk, "desk-ada", `"!desk:example.com"`, 1), `desk room "!desk:example.com"`},
+		{"duplicate", strings.Replace(desk, `"!lounge:example.com"`, "{ id: desk-ada, transport: stage }", 1), `room "desk-ada" listed twice`},
+		{"bad transport", strings.Replace(desk, "transport: stage", "transport: irc", 1), `transport must be "matrix" or "stage"`},
+		{"no host", strings.Replace(desk, "127.0.0.1:8650", ":8650", 1), "name the host"},
+		{"any v4", strings.Replace(desk, "127.0.0.1:8650", "0.0.0.0:8650", 1), "name the host"},
+		{"any v6", strings.Replace(desk, "127.0.0.1:8650", "[::]:8650", 1), "name the host"},
+		{"no port", strings.Replace(desk, "127.0.0.1:8650", "127.0.0.1", 1), "must be host:port"},
+		{"no token env", strings.Replace(desk, ", token_env: STAGE_TOKEN", "", 1), "stage.token_env is required"},
+	} {
+		_, err := Parse([]byte(tc.yaml), env(withToken))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
+	}
+	if _, err := Parse([]byte(desk), env(threeEnv)); err == nil || !strings.Contains(err.Error(), "stage.token_env: environment variable STAGE_TOKEN is not set") {
+		t.Errorf("empty token: %v", err)
+	}
+}
