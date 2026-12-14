@@ -16,6 +16,10 @@
 //   - It prints user, message, notice, reaction and typing events, typing
 //     only when an agent starts. It ignores event types and fields it does
 //     not know.
+//   - Everything the server sends is passed through clean before it is
+//     printed: replies are model output, and a control character such as
+//     ESC would let them drive the terminal (move the cursor, set the
+//     title, write the clipboard).
 //   - At the end of the input it stays until every line it posted has come
 //     back as a user event, no agent is typing, and the stream has been
 //     quiet for Client.Quiet; then it exits. It also exits when its context
@@ -146,7 +150,7 @@ func (c *Client) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 	seen := map[string]bool{}
 	for _, h := range history {
 		seen[h.ID] = true
-		fmt.Fprintf(out, "[%s] %s\n", speaker(h.Sender), h.Text)
+		fmt.Fprintf(out, "[%s] %s\n", speaker(h.Sender), clean(h.Text))
 	}
 
 	lines := make(chan string)
@@ -194,7 +198,7 @@ func (c *Client) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 			}
 			id, err := c.post(ctx, line)
 			if err != nil {
-				fmt.Fprintf(out, "! not sent: %v\n", err)
+				fmt.Fprintf(out, "! not sent: %s\n", clean(err.Error()))
 				continue
 			}
 			if !seen[id] { // its user event may already have arrived
@@ -217,14 +221,14 @@ func (c *Client) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 			switch e.typ {
 			case "user":
 				delete(pending, e.ID)
-				fmt.Fprintf(out, "[you] %s\n", e.Text)
+				fmt.Fprintf(out, "[you] %s\n", clean(e.Text))
 			case "message":
 				typing[e.Agent] = false
-				fmt.Fprintf(out, "[%s] %s\n", speaker(e.Agent), e.Text)
+				fmt.Fprintf(out, "[%s] %s\n", speaker(e.Agent), clean(e.Text))
 			case "notice":
-				fmt.Fprintf(out, "-- %s: %s\n", speaker(e.Agent), e.Text)
+				fmt.Fprintf(out, "-- %s: %s\n", speaker(e.Agent), clean(e.Text))
 			case "reaction":
-				fmt.Fprintf(out, "-- %s reacted %s\n", speaker(e.Agent), e.Key)
+				fmt.Fprintf(out, "-- %s reacted %s\n", speaker(e.Agent), clean(e.Key))
 			case "typing":
 				if e.On && !typing[e.Agent] {
 					fmt.Fprintf(out, "-- %s is typing…\n", speaker(e.Agent))
@@ -246,8 +250,22 @@ func speaker(key string) string {
 	if key == "user" {
 		return "you"
 	}
+	key = clean(key)
 	r, n := utf8.DecodeRuneInString(key)
 	return string(unicode.ToUpper(r)) + key[n:]
+}
+
+// clean drops the control characters (C0, DEL and C1) from text the server
+// sent, keeping newlines and tabs, so that printing it cannot send the
+// terminal an escape sequence. Invalid UTF-8 becomes U+FFFD, which also
+// removes a lone C1 byte such as 0x9b.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func (c *Client) endpoint(path string) string {
