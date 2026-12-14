@@ -21,9 +21,15 @@
 //     ESC would let them drive the terminal (move the cursor, set the
 //     title, write the clipboard).
 //   - At the end of the input it stays until every line it posted has come
-//     back as a user event, no agent is typing, and the stream has been
-//     quiet for Client.Quiet; then it exits. It also exits when its context
-//     ends (an interrupt) or the stream closes.
+//     back as a user event, no agent is typing, an agent has answered the
+//     last line, and the stream has been quiet for Client.Quiet; then it
+//     exits. An agent has answered once any message, notice, reaction or
+//     typing event arrives after that line was posted: a run can start
+//     long after the user event (a backend retrying a 429, a router call,
+//     another bot's run ahead of it), and until it starts nothing is typing.
+//     A line may get no answer at all (a silent turn, a router that picks no
+//     one), so after Client.Wait it stops waiting for one. It also exits
+//     when its context ends (an interrupt) or the stream closes.
 package chat
 
 import (
@@ -52,6 +58,12 @@ const (
 // DefaultQuiet is how long the stream must be quiet, after the input ends,
 // before the client exits.
 const DefaultQuiet = 3 * time.Second
+
+// DefaultWait is how long the client waits, after posting its last line,
+// for an agent to answer it. It covers a run that Hermes starts only after
+// its 429 retries (three, each at most a minute) or that waits behind
+// another bot's run.
+const DefaultWait = 3 * time.Minute
 
 // HistoryLimit is how many history entries the client prints on start.
 const HistoryLimit = 50
@@ -100,6 +112,7 @@ type Client struct {
 	Token string
 	Room  string
 	Quiet time.Duration // 0: DefaultQuiet
+	Wait  time.Duration // 0: DefaultWait
 	HTTP  *http.Client  // nil: http.DefaultClient
 }
 
@@ -131,6 +144,10 @@ func (c *Client) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 	quiet := c.Quiet
 	if quiet == 0 {
 		quiet = DefaultQuiet
+	}
+	wait := c.Wait
+	if wait == 0 {
+		wait = DefaultWait
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -170,10 +187,15 @@ func (c *Client) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 	pending := map[string]bool{} // ids of posted lines whose user event has not arrived
 	typing := map[string]bool{}  // agents typing now
 	inputDone := false
+	answered := true    // an agent event arrived after the last line was posted
+	var asked time.Time // when the last line was posted
 	idle := time.NewTimer(quiet)
 	defer idle.Stop()
 	settled := func() bool {
 		if !inputDone || len(pending) > 0 {
+			return false
+		}
+		if !answered && time.Since(asked) < wait {
 			return false
 		}
 		for _, on := range typing {
@@ -196,8 +218,12 @@ func (c *Client) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
+			// Reset before posting: the reply may arrive before the post returns.
+			wasAnswered, wasAsked := answered, asked
+			answered, asked = false, time.Now()
 			id, err := c.post(ctx, line)
 			if err != nil {
+				answered, asked = wasAnswered, wasAsked // nothing was sent to answer
 				fmt.Fprintf(out, "! not sent: %s\n", clean(err.Error()))
 				continue
 			}
@@ -217,6 +243,10 @@ func (c *Client) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 					continue
 				}
 				seen[e.ID] = true
+			}
+			switch e.typ {
+			case "message", "notice", "reaction", "typing":
+				answered = true
 			}
 			switch e.typ {
 			case "user":

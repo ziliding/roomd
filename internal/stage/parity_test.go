@@ -112,7 +112,12 @@ func newDesk(t *testing.T, o deskOpts) *desk {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := New(Options{Token: token, User: "@alex:z", Rooms: []string{"desk"}, Handle: orch.Handle, Hub: hub, Log: log})
+	agents := map[string]string{}
+	for _, p := range cast {
+		agents[p.MXID] = p.Key
+	}
+	srv := New(Options{Token: token, User: "@alex:z", Rooms: []string{"desk"}, Handle: orch.Handle, Hub: hub,
+		Store: store, Agents: agents, Log: log})
 	e := &stageEnv{t: t, url: "http://" + ln.Addr().String(), cancel: cancel, served: make(chan error, 1)}
 	go func() { e.served <- Serve(ctx, ln, srv) }()
 	return &desk{stageEnv: e, orch: orch, runs: runs, events: e.stream("desk")}

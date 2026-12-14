@@ -469,8 +469,12 @@ an argument), prints the room's last 50 entries, then posts each line you
 type and prints what arrives: replies as `[Eve] text`, your own messages as
 `[you] text`, and notices, reactions and `Eve is typing…` on lines that
 start with `--`. It ends on Ctrl-C, or at the end of its input once every
-line has come back, no one is typing and the room has been quiet for 3
-seconds, so `echo hi | roomd chat --room desk-eve` waits for the reply.
+line has come back, a character has answered the last one (with a reply, a
+notice, a reaction or by typing), no one is typing and the room has been
+quiet for 3 seconds, so `echo hi | roomd chat --room desk-eve` waits for the
+reply even when the run starts late (Hermes retrying a 429, a router call,
+another bot's run ahead of it). A line that gets no answer at all (a silent
+turn) ends the wait after 3 minutes.
 
 ```sh
 export ROOMD_STAGE_URL=http://127.0.0.1:8650 ROOMD_STAGE_TOKEN=...

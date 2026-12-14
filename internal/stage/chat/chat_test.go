@@ -62,3 +62,54 @@ func TestChatDropsControlCharacters(t *testing.T) {
 		t.Fatalf("a control character reached the output: %q", out.String())
 	}
 }
+
+// A message may get no reply at all (a silent turn, a router that picks no
+// one). Then roomd chat waits Client.Wait after posting, not forever, and
+// not just Client.Quiet.
+func TestChatGivesUpOnAReplyAfterWait(t *testing.T) {
+	posted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/stage/rooms/desk/messages":
+			fmt.Fprint(w, "[]")
+		case r.Method == http.MethodPost && r.URL.Path == "/stage/rooms/desk/messages":
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprint(w, `{"id":"$p1"}`)
+			close(posted)
+		case r.Method == http.MethodGet && r.URL.Path == "/stage/rooms/desk/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.(http.Flusher).Flush()
+			select {
+			case <-posted:
+			case <-r.Context().Done():
+				return
+			}
+			fmt.Fprint(w, "event: user\ndata: {\"id\":\"$p1\",\"text\":\"hi\",\"ts\":1,\"room\":\"desk\"}\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	const quiet, wait = 50 * time.Millisecond, 600 * time.Millisecond
+	c := chat.Client{URL: srv.URL, Token: "t", Room: "desk", Quiet: quiet, Wait: wait}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := c.Run(ctx, strings.NewReader("hi\n"), &out); err != nil {
+		t.Fatalf("run: %v\n%q", err, out.String())
+	}
+	took := time.Since(start)
+	if ctx.Err() != nil {
+		t.Fatalf("chat did not exit after Wait:\n%s", out.String())
+	}
+	if took < wait {
+		t.Fatalf("chat exited after %v, before Wait (%v) had passed with no reply", took, wait)
+	}
+	if out.String() != "[you] hi\n" {
+		t.Fatalf("output %q", out.String())
+	}
+}

@@ -337,6 +337,54 @@ func TestChat(t *testing.T) {
 	}
 }
 
+// runChat runs roomd chat on the desk room with input and returns what it
+// printed. It fails the test unless the client exits on its own.
+func runChat(t *testing.T, url, input string) string {
+	t.Helper()
+	var out bytes.Buffer
+	c := chat.Client{URL: url, Token: token, Room: "desk", Quiet: 200 * time.Millisecond, Wait: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.Run(ctx, strings.NewReader(input), &out); err != nil {
+		t.Fatalf("run: %v\n%s", err, out.String())
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("chat did not exit:\n%s", out.String())
+	}
+	return out.String()
+}
+
+// roomd chat waits for a reply whose run starts later than Client.Quiet
+// after the message: here Hermes answers the first start with 429 and
+// Retry-After: 1, so for a second the room is quiet and no one is typing.
+func TestChatWaitsForALateRun(t *testing.T) {
+	d := newDesk(t, deskOpts{})
+	d.runs.StartStatus = func(n int) int {
+		if n == 1 {
+			return http.StatusTooManyRequests
+		}
+		return 0
+	}
+	got := runChat(t, d.url, "hello Ada\n")
+	if want := "[you] hello Ada\n-- Ada is typing…\n[Ada] hi from ada\n"; got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// roomd chat waits through a background hand-off: the run stays typing
+// after the notice, so the client stays until the result arrives.
+func TestChatWaitsForABackgroundResult(t *testing.T) {
+	d := newDesk(t, deskOpts{backgroundAfter: 30 * time.Millisecond, reply: func(string, int) string {
+		time.Sleep(time.Second)
+		return "done: the report"
+	}})
+	got := runChat(t, d.url, "Ada, write the report\n")
+	want := "[you] Ada, write the report\n-- Ada is typing…\n-- Ada: Ada is working on it…\n[Ada] done: the report\n"
+	if got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 // roomd chat takes the stage URL and token only from the environment, and
 // reports a refused token or a room that is not a desk room.
 func TestChatMain(t *testing.T) {
